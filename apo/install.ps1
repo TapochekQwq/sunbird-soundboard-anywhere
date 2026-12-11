@@ -7,10 +7,18 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$mixerSrc = Join-Path $PSScriptRoot "SoundboardMixer.dll"
-$gateSrc = Join-Path $PSScriptRoot "SoundboardGate.dll"
-if (-not (Test-Path $mixerSrc)) { throw "SoundboardMixer.dll not found next to install.ps1 (build it first: build.bat)" }
-if ($MicGate -and -not (Test-Path $gateSrc)) { throw "SoundboardGate.dll not found next to install.ps1 (build it first: build.bat)" }
+# the DLLs sit next to this script, or in ..\bin when you run it from a clone of the repository
+function Find-Dll($name) {
+    foreach ($dir in @($PSScriptRoot, (Join-Path $PSScriptRoot "..\bin"))) {
+        $path = Join-Path $dir $name
+        if (Test-Path $path) { return (Resolve-Path $path).Path }
+    }
+    return (Join-Path $PSScriptRoot $name)
+}
+$mixerSrc = Find-Dll "SoundboardMixer.dll"
+$gateSrc = Find-Dll "SoundboardGate.dll"
+if (-not (Test-Path $mixerSrc)) { throw "SoundboardMixer.dll not found next to install.ps1 (build it first: build.bat, or use ..\bin)" }
+if ($MicGate -and -not (Test-Path $gateSrc)) { throw "SoundboardGate.dll not found next to install.ps1 (build it first: build.bat, or use ..\bin)" }
 
 $eapo = (Get-ItemProperty "HKLM:\SOFTWARE\EqualizerAPO" -ErrorAction SilentlyContinue).InstallPath
 if (-not $eapo) { $eapo = "C:\Program Files\EqualizerAPO" }

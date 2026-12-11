@@ -3,8 +3,10 @@
 // decodes it to mono float32 and writes it into C:\ProgramData\SoundboardAnywhere\mix.bin,
 // where SoundboardMixer.dll (VST2 inside Equalizer APO) mixes it into the microphone.
 //
-// Exports (phoenix.native.call): sba_play("<gain>\t<url>[\t<ptt options>]"), sba_status(), sba_stop(),
-// sba_ptt_spec("<virtual-key codes>"), sba_ptt_hold("<keep>\t<mute>\t<ms>"), sba_ptt_release().
+// Exports (phoenix.native.call): sba_play("<gain>\t<url>[\t<ptt options>[\t<own volume>]]"), sba_status(), sba_stop(),
+// sba_ptt_spec("<virtual-key codes>"), sba_ptt_hold("<keep>\t<mute>\t<ms>"), sba_ptt_release(),
+// sba_config("<key>\t<value>\n..."), sba_hotkeys("<virtual-key codes>\t<sound id>\t<own volume>\n...").
+// Every export returns quickly: phoenix.native.call runs on the plugin's thread.
 // Push-to-talk (ptt.h): while a sound plays the plugin holds the user's push-to-talk key.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -22,6 +24,8 @@
 #include <thread>
 #include <vector>
 
+#include "hotkeys.h"
+#include "monitor.h"
 #include "ptt.h"
 #include "shared_file.h"
 
@@ -53,6 +57,29 @@ struct PttOpts {
     int lead = 100;   // ms between pressing the key and the start of the sound
     int tail = 150;   // ms the key stays held after the sound ends
 };
+
+// Settings the plugin pushes with sba_config. Hotkeys (which the library handles on its own) use them.
+struct Config {
+    float volume = 0.8f;          // sound volume for others, 0..1
+    bool monitor = false;         // play the sound to yourself too
+    float monitorVolume = 0.5f;
+    PttOpts ptt;
+};
+Config g_cfg;
+sba::hotkeys::Manager g_hotkeys;
+
+Config getConfig() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_cfg;
+}
+
+// Mixer heartbeat watcher: the VST counts audio blocks at offset 16 of mix.bin. Watching it on a thread keeps
+// sba_status from having to wait.
+std::atomic<uint64_t> g_lastBeat{0};
+std::atomic<uint64_t> g_watchStarted{0};
+std::atomic<bool> g_watchQuit{false};
+std::atomic<bool> g_watchOn{false};
+std::thread g_watcher;
 
 void setLast(const std::string& s) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -259,7 +286,43 @@ bool writeMuteDeadline(uint64_t deadlineMs) {
     return true;
 }
 
-void playWorker(std::wstring url, float gain, PttOpts ptt) {
+void watchMain() {
+    uint32_t last = 0;
+    bool have = false;
+    while (!g_watchQuit.load()) {
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (!g_file.view) g_file.open();
+            if (g_file.view) {
+                const uint32_t now = reinterpret_cast<std::atomic<uint32_t>*>(g_file.view + 16)->load();
+                if (have && now != last) g_lastBeat.store(GetTickCount64());
+                last = now;
+                have = true;
+            } else {
+                have = false;
+            }
+        }
+        Sleep(100);
+    }
+}
+
+void startWatcher() {
+    bool expected = false;
+    if (!g_watchOn.compare_exchange_strong(expected, true)) return;
+    g_watchQuit = false;
+    g_watchStarted = GetTickCount64();
+    try { g_watcher = std::thread(watchMain); } catch (...) { g_watchOn = false; }
+}
+
+void stopWatcher() {
+    if (!g_watchOn.load()) return;
+    g_watchQuit = true;
+    if (g_watcher.joinable()) g_watcher.join();
+    g_watchOn = false;
+    g_lastBeat = 0;
+}
+
+void playWorker(std::wstring url, float gain, PttOpts ptt, float ownVolume) {
     std::vector<uint8_t> data;
     std::string err;
     Pcm pcm;
@@ -284,6 +347,10 @@ void playWorker(std::wstring url, float gain, PttOpts ptt) {
         return;
     }
     setLast("played, slot " + std::to_string(slot) + ", " + std::to_string(pcm.mono.size()) + " samples" + pttNote);
+    {
+        const Config cfg = getConfig();
+        if (cfg.monitor) sba::monitor::play(pcm.mono, pcm.rate, ownVolume * cfg.monitorVolume);   // returns when it is over
+    }
 }
 
 std::vector<std::string> splitTabs(const std::string& text) {
@@ -312,17 +379,51 @@ std::wstring widen(const std::string& s) {
     return w;
 }
 
+float clampFloat(const std::string& s, float lo, float hi, float fallback) {
+    if (s.empty()) return fallback;
+    const float v = static_cast<float>(std::atof(s.c_str()));
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+bool parseVks(const std::string& text, std::vector<int>& out) {
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && text[i] == ' ') ++i;
+        if (i >= text.size()) break;
+        char* end = nullptr;
+        const long v = std::strtol(text.c_str() + i, &end, 10);
+        if (end == text.c_str() + i || v < 1 || v > 254) return false;
+        out.push_back(static_cast<int>(v));
+        i = static_cast<size_t>(end - text.c_str());
+    }
+    return true;
+}
+
+// a hotkey went off: play that sound with the settings the plugin pushed
+void onHotkey(const std::string& soundId, float ownVolume) {
+    const Config cfg = getConfig();
+    float gain = ownVolume * cfg.volume;
+    if (gain > 1.0f) gain = 1.0f;
+    std::wstring url = L"https://cdn.discordapp.com/soundboard-sounds/" + widen(soundId);
+    try { std::thread(playWorker, std::move(url), gain, cfg.ptt, ownVolume).detach(); } catch (...) { setLast("error: could not start (hotkey)"); }
+}
+
 }  // namespace
 
 extern "C" {
 
 __declspec(dllexport) int sunbird_native_init(const void*) {
     g_ptt.setMuteWriter(writeMuteDeadline);
+    g_hotkeys.setTrigger(onHotkey);
+    startWatcher();
     return 0;
 }
 
 __declspec(dllexport) void sunbird_native_unload(void) {
+    g_hotkeys.shutdown();
+    sba::monitor::stopAll();
     g_ptt.shutdown();   // lets go of the key, ends the mic mute and removes the keyboard hook
+    stopWatcher();
     std::lock_guard<std::mutex> lock(g_mutex);
     g_file.close();
 }
@@ -347,7 +448,8 @@ __declspec(dllexport) void sba_play(const uint8_t* arg, size_t len, Reply reply,
         ptt.lead = clampInt(parts[5], 0, 1000, 100);
         ptt.tail = clampInt(parts[6], 0, 2000, 150);
     }
-    try { std::thread(playWorker, std::move(url), gain, ptt).detach(); } catch (...) { say(reply, slot, "error: could not start"); return; }
+    const float own = parts.size() >= 8 ? clampFloat(parts[7], 0.0f, 1.0f, gain) : gain;
+    try { std::thread(playWorker, std::move(url), gain, ptt, own).detach(); } catch (...) { say(reply, slot, "error: could not start"); return; }
     say(reply, slot, "ok");
 }
 
@@ -385,30 +487,92 @@ __declspec(dllexport) void sba_ptt_release(const uint8_t*, size_t, Reply reply, 
     say(reply, slot, "ok");
 }
 
-// "ok mixer=<0|1> rate=<hz> last=<text>" or "error: <text>"
+// "ok mixer=<0|1> rate=<hz> hook=.. held=.. phys=.. hotkeys=<n> last=<text>" or "error: <text>". Never waits long.
 __declspec(dllexport) void sba_status(const uint8_t*, size_t, Reply reply, void* slot) {
-    uint32_t a = 0, b = 0, rate = 0;
+    startWatcher();
+    // right after the watcher started it has not seen a heartbeat change yet
+    const uint64_t since = GetTickCount64() - g_watchStarted.load();
+    if (since < 300) Sleep(static_cast<DWORD>(300 - since));
+    uint32_t rate = 0;
     std::string last;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_file.view && !g_file.open()) { say(reply, slot, "error: mix.bin not found. Run apo\\install.ps1 as administrator."); return; }
-        a = reinterpret_cast<std::atomic<uint32_t>*>(g_file.view + 16)->load();
-    }
-    Sleep(120);
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_file.view) { say(reply, slot, "error: mix.bin closed"); return; }
-        b = reinterpret_cast<std::atomic<uint32_t>*>(g_file.view + 16)->load();
         rate = reinterpret_cast<uint32_t*>(g_file.view)[2];
         last = g_last;
     }
-    say(reply, slot, std::string("ok mixer=") + (a != b ? "1" : "0") + " rate=" + std::to_string(rate) +
+    const uint64_t beat = g_lastBeat.load();
+    const bool alive = beat != 0 && GetTickCount64() - beat < 700;
+    say(reply, slot, std::string("ok mixer=") + (alive ? "1" : "0") + " rate=" + std::to_string(rate) +
                      " hook=" + (g_ptt.hookRunning() ? "1" : "0") + " held=" + (g_ptt.holding() ? "1" : "0") +
-                     " phys=" + (g_ptt.physical() ? "1" : "0") + " last=" + last);
+                     " phys=" + (g_ptt.physical() ? "1" : "0") + " hotkeys=" + std::to_string(g_hotkeys.count()) + " last=" + last);
+}
+
+// arg: lines "<key>\t<value>". Keys: volume (0..100), monitor (0|1), monitorVolume (0..100),
+// ptt (0|1), pttKeep (0|1), pttMute (0|1), pttLead (ms), pttTail (ms). Used by hotkeys; sba_play brings its own.
+__declspec(dllexport) void sba_config(const uint8_t* arg, size_t len, Reply reply, void* slot) {
+    const std::string text(reinterpret_cast<const char*>(arg), len);
+    Config next = getConfig();
+    size_t from = 0;
+    while (from <= text.size()) {
+        size_t nl = text.find('\n', from);
+        if (nl == std::string::npos) nl = text.size();
+        std::string line = text.substr(from, nl - from);
+        from = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos) continue;
+        const std::string key = line.substr(0, tab), val = line.substr(tab + 1);
+        if (key == "volume") next.volume = clampFloat(val, 0.0f, 100.0f, 80.0f) / 100.0f;
+        else if (key == "monitor") next.monitor = val == "1";
+        else if (key == "monitorVolume") next.monitorVolume = clampFloat(val, 0.0f, 100.0f, 50.0f) / 100.0f;
+        else if (key == "ptt") next.ptt.on = val == "1";
+        else if (key == "pttKeep") next.ptt.keep = val != "0";
+        else if (key == "pttMute") next.ptt.mute = val == "1";
+        else if (key == "pttLead") next.ptt.lead = clampInt(val, 0, 1000, 100);
+        else if (key == "pttTail") next.ptt.tail = clampInt(val, 0, 2000, 150);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_cfg = next;
+    }
+    say(reply, slot, "ok");
+}
+
+// arg: lines "<virtual-key codes>\t<sound id>\t<own volume 0..1>", modifiers first. Replaces all hotkeys.
+// Answer: "ok registered=<n> failed=<line index,...>" (indexes count the valid lines from 0).
+__declspec(dllexport) void sba_hotkeys(const uint8_t* arg, size_t len, Reply reply, void* slot) {
+    const std::string text(reinterpret_cast<const char*>(arg), len);
+    std::vector<sba::hotkeys::Entry> entries;
+    size_t from = 0;
+    while (from <= text.size()) {
+        size_t nl = text.find('\n', from);
+        if (nl == std::string::npos) nl = text.size();
+        std::string line = text.substr(from, nl - from);
+        from = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const std::vector<std::string> p = splitTabs(line);
+        if (p.size() < 2) { say(reply, slot, "error: bad hotkey line"); return; }
+        sba::hotkeys::Entry e;
+        if (!parseVks(p[0], e.vks) || e.vks.empty()) { say(reply, slot, "error: bad key code"); return; }
+        e.soundId = p[1];
+        if (e.soundId.empty() || e.soundId.size() > 24 || e.soundId.find_first_not_of("0123456789") != std::string::npos) { say(reply, slot, "error: bad sound id"); return; }
+        e.ownVolume = p.size() >= 3 ? clampFloat(p[2], 0.0f, 1.0f, 1.0f) : 1.0f;
+        entries.push_back(std::move(e));
+        if (entries.size() > 64) { say(reply, slot, "error: too many hotkeys"); return; }
+    }
+    std::vector<int> failed;
+    const std::string err = g_hotkeys.set(entries, failed);
+    if (!err.empty()) { say(reply, slot, "error: " + err); return; }
+    std::string out = "ok registered=" + std::to_string(entries.size() - failed.size()) + " failed=";
+    for (size_t i = 0; i < failed.size(); ++i) out += (i ? "," : "") + std::to_string(failed[i]);
+    say(reply, slot, out);
 }
 
 __declspec(dllexport) void sba_stop(const uint8_t*, size_t, Reply reply, void* slot) {
     g_ptt.release();
+    sba::monitor::stopAll();
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file.view && g_file.writable) {
         for (int i = 0; i < sba::kSlots; ++i) {

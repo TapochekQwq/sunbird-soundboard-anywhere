@@ -1,0 +1,49 @@
+name: build
+on:
+  push:
+    branches: [main]
+    paths: ["native/**", "apo/**", ".github/workflows/build.yml"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-dlls:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64-posix cmake
+      - name: ptt core test (runs anywhere)
+        run: g++ -std=c++17 native/tests/ptt_core_test.cpp -o /tmp/ptt_test && /tmp/ptt_test
+      - name: libopus 1.5.2 (static)
+        run: |
+          curl -fsSL -o opus.tgz https://codeload.github.com/xiph/opus/tar.gz/refs/tags/v1.5.2
+          tar xzf opus.tgz
+          cat > mingw.cmake <<'TC'
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_SYSTEM_PROCESSOR x86_64)
+          set(CMAKE_C_COMPILER x86_64-w64-mingw32-gcc-posix)
+          set(CMAKE_CXX_COMPILER x86_64-w64-mingw32-g++-posix)
+          set(CMAKE_RC_COMPILER x86_64-w64-mingw32-windres)
+          TC
+          cmake -S opus-1.5.2 -B opus-build -DCMAKE_TOOLCHAIN_FILE=$PWD/mingw.cmake -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_STACK_PROTECTOR=OFF \
+            -DOPUS_FORTIFY_SOURCE=OFF -DCMAKE_INSTALL_PREFIX=$PWD/opus-install
+          cmake --build opus-build -j4
+          cmake --install opus-build
+      - name: Build the DLLs
+        run: |
+          mkdir -p out
+          x86_64-w64-mingw32-gcc-posix -O2 -w -c native/stb_vorbis.c -o out/stb_vorbis.o
+          x86_64-w64-mingw32-g++-posix -O2 -std=c++17 -Wall -Wextra -shared -static -static-libgcc -static-libstdc++ \
+            -Iopus-install/include/opus -Iopus-install/include native/sba_native.cpp out/stb_vorbis.o \
+            opus-install/lib/libopus.a -lwinhttp -lwinmm -s -o out/sba_native.dll
+          make -C apo CXX=x86_64-w64-mingw32-g++-posix
+          cp apo/SoundboardMixer.dll apo/SoundboardGate.dll out/
+          sha256sum out/*.dll | tee out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dlls
+          path: out/*

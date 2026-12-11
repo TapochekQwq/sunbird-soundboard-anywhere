@@ -1,7 +1,9 @@
 node_modules/
 dist/
 native/target/
-*.dll
 *.obj
 *.exp
 *.lib
+# prebuilt DLLs live in bin/ and are committed on purpose (the plugin loads sba_native.dll from there)
+apo/*.dll
+native/*.dll
