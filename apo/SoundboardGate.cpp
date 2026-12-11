@@ -1,5 +1,5 @@
 // SoundboardGate: optional 64-bit VST2 effect for Equalizer APO.
-// Silences the microphone while the Vencord plugin asks for it (a sound is playing and you are
+// Silences the microphone while the Sunbird plugin asks for it (a sound is playing and you are
 // not physically holding push-to-talk). Put it BEFORE SoundboardMixer.dll in config.txt, so the
 // sound that the mixer adds afterwards is not silenced.
 // Fail-open: if the shared file is missing, unreadable or the lease expired, audio passes through.

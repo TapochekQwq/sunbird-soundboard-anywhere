@@ -23,7 +23,7 @@ if (-not $Device) {
     exit 1
 }
 
-# 1) shared file between Discord (Vencord plugin) and the VSTs inside the Windows audio service
+# 1) shared file between the Sunbird plugin and the VSTs inside the Windows audio service
 $dir = Join-Path $env:ProgramData "SoundboardAnywhere"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $mix = Join-Path $dir "mix.bin"
@@ -76,4 +76,4 @@ if ($content -notmatch "SoundboardMixer\.dll") {
 }
 
 Write-Host "Done. Restart the audio service if the mic was already open:  Restart-Service audiosrv -Force" -ForegroundColor Green
-Write-Host "Then set the plugin option 'Soundpad style' in Vencord and keep Discord's input on your real microphone."
+Write-Host "Then install the Sunbird plugin (see the README) and keep Discord's input on your real microphone."
