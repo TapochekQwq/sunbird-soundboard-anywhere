@@ -8,8 +8,8 @@
 // C:\ProgramData\SoundboardAnywhere\mix.bin, where SoundboardMixer.dll (Equalizer APO, on your microphone) mixes it
 // into the mic. It also holds push-to-talk, plays the sound to you (monitor) and handles the global hotkeys.
 // The URL is pinned to a commit, the hash is checked by Sunbird before the library is loaded.
-const DLL_URL = "https://raw.githubusercontent.com/TapochekQwq/sunbird-soundboard-anywhere/45dc26d2e7c22decda27925d218550d54b6dfe55/bin/sba_native.dll";
-const DLL_SHA256 = "2c19acf4c6f9ced03e78cd9ef222e874fbc7a028538fcbb4b736d457cc01a94a";
+const DLL_URL = "https://raw.githubusercontent.com/TapochekQwq/sunbird-soundboard-anywhere/30f184672fa4332830dde4b8524a61e2ea0184bf/bin/sba_native.dll";
+const DLL_SHA256 = "055fd24b3a2a30c282112613c167d06692d9b3aaae93071b990c227b6aefd9f6";
 
 const settings = phoenix.settings.define({
   volume: {
@@ -372,7 +372,11 @@ async function testPtt() {
     await phoenix.sleep(2300);
     const status = await call("sba_status");
     phoenix.log.info("ptt test:", status);
-    say(status.includes("held=0") ? "push-to-talk test done, the key was released." : "push-to-talk is still held, press your key once to let go.");
+    const keys = /keys=(\S+)/.exec(status)?.[1] ?? "?";
+    say(
+      (status.includes("held=0") ? "push-to-talk test done, the key was released." : "push-to-talk is still held, press your key once to let go.") +
+        ` Debug: hook=${/hook=(\d)/.exec(status)?.[1] ?? "?"} remap=${/remap=(\d)/.exec(status)?.[1] ?? "?"} your key down/up/swallowed=${keys}`,
+    );
   } catch (e) {
     say(errText(e));
   }
