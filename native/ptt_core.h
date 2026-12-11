@@ -89,6 +89,11 @@ public:
         return acts;
     }
 
+    bool isKey(int vk) const {
+        std::lock_guard<std::mutex> lock(m_);
+        return isSpec(vk);
+    }
+
     // the user is physically holding the whole PTT key right now
     bool physical() const { return physFlag_.load(); }
 

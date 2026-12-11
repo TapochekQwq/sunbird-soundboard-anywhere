@@ -520,7 +520,7 @@ __declspec(dllexport) void sba_status(const uint8_t*, size_t, Reply reply, void*
     const uint64_t beat = g_lastBeat.load();
     const bool alive = beat != 0 && GetTickCount64() - beat < 700;
     say(reply, slot, std::string("ok mixer=") + (alive ? "1" : "0") + " rate=" + std::to_string(rate) +
-                     " remap=" + (g_ptt.remapping() ? "1" : "0") + " hook=" + (g_ptt.hookRunning() ? "1" : "0") + " held=" + (g_ptt.holding() ? "1" : "0") +
+                     " keys=" + g_ptt.diag() + " remap=" + (g_ptt.remapping() ? "1" : "0") + " hook=" + (g_ptt.hookRunning() ? "1" : "0") + " held=" + (g_ptt.holding() ? "1" : "0") +
                      " phys=" + (g_ptt.physical() ? "1" : "0") + " hotkeys=" + std::to_string(g_hotkeys.count()) + " last=" + last);
 }
 

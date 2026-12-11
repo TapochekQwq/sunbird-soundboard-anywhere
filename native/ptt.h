@@ -98,6 +98,11 @@ public:
 
     bool remapping() const { return remapVk_ != 0; }
 
+    // diagnostics: key-downs and key-ups of the push-to-talk key the hook saw (not ours), releases it swallowed
+    std::string diag() const {
+        return std::to_string(seenDown_.load()) + "/" + std::to_string(seenUp_.load()) + "/" + std::to_string(swallowed_.load());
+    }
+
     // Takes the keyboard hook off and puts it back. Hooks run newest first, so a hook installed after Discord's
     // own sees the user's key before Discord does (the Vencord version's helper got this by starting on joining a call).
     std::string rehook() {
@@ -226,12 +231,14 @@ private:
             // our own injected events return before anything is locked: injecting waits for this hook
             if ((down || up) && k->dwExtraInfo != kMagic) {
                 Manager* m = self();
+                if (m && m->core_.isKey(static_cast<int>(k->vkCode))) (down ? m->seenDown_ : m->seenUp_)++;
                 if (m && m->remapVk_ && norm(static_cast<int>(k->vkCode)) == norm(m->physVk_)) {
                     m->core_.onKey(static_cast<int>(k->vkCode), down);   // only tracks the physical state
                     m->cv_.notify_all();
                     return 1;   // Discord never sees the real key, only the remapped one
                 }
                 if (m && m->core_.onKey(static_cast<int>(k->vkCode), down)) {
+                    m->swallowed_++;
                     m->scheduleBelt();
                     return 1;  // swallow the user's release while a sound still plays
                 }
@@ -344,6 +351,7 @@ private:
     Core core_;
     MuteWriter writeMute_ = nullptr;
 
+    std::atomic<int> seenDown_{0}, seenUp_{0}, swallowed_{0};
     std::atomic<int> remapVk_{0};   // 0 = off
     int physVk_ = 0;                // the user's physical key when it is a single key
     bool outDown_ = false;          // remap mode: the virtual key is down right now
