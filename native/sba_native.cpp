@@ -471,6 +471,16 @@ __declspec(dllexport) void sba_ptt_spec(const uint8_t* arg, size_t len, Reply re
     say(reply, slot, err.empty() ? "ok" : "error: " + err);
 }
 
+// arg: virtual-key code of the key Discord listens to ("remap mode", see ptt.h), or "" / "0" = off.
+// Needs sba_ptt_spec with one plain key first.
+__declspec(dllexport) void sba_ptt_remap(const uint8_t* arg, size_t len, Reply reply, void* slot) {
+    const std::string text(reinterpret_cast<const char*>(arg), len);
+    const long v = text.empty() ? 0 : std::strtol(text.c_str(), nullptr, 10);
+    if (v < 0 || v > 254) { say(reply, slot, "error: bad key code"); return; }
+    const std::string err = g_ptt.setRemap(static_cast<int>(v));
+    say(reply, slot, err.empty() ? "ok" : "error: " + err);
+}
+
 // arg: "<keep 0|1>\t<mute 0|1>\t<ms>": holds the key for ms (used by the test button).
 __declspec(dllexport) void sba_ptt_hold(const uint8_t* arg, size_t len, Reply reply, void* slot) {
     const std::vector<std::string> parts = splitTabs(std::string(reinterpret_cast<const char*>(arg), len));
@@ -504,7 +514,7 @@ __declspec(dllexport) void sba_status(const uint8_t*, size_t, Reply reply, void*
     const uint64_t beat = g_lastBeat.load();
     const bool alive = beat != 0 && GetTickCount64() - beat < 700;
     say(reply, slot, std::string("ok mixer=") + (alive ? "1" : "0") + " rate=" + std::to_string(rate) +
-                     " hook=" + (g_ptt.hookRunning() ? "1" : "0") + " held=" + (g_ptt.holding() ? "1" : "0") +
+                     " remap=" + (g_ptt.remapping() ? "1" : "0") + " hook=" + (g_ptt.hookRunning() ? "1" : "0") + " held=" + (g_ptt.holding() ? "1" : "0") +
                      " phys=" + (g_ptt.physical() ? "1" : "0") + " hotkeys=" + std::to_string(g_hotkeys.count()) + " last=" + last);
 }
 

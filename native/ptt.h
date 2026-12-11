@@ -54,6 +54,8 @@ inline void inject(const Acts& acts) {
     }
 }
 
+inline void injectOne(int vk, bool down) { inject(Acts{{vk, down}}); }
+
 class Manager {
 public:
     // writes the microphone mute deadline (epoch ms, 0 = not muted) into mix.bin; false when it is not possible
@@ -71,9 +73,30 @@ public:
     // Sets the key (virtual-key codes, modifiers first). Starts the keyboard hook when needed. "" = ok.
     std::string setSpec(const std::vector<int>& vks) {
         core_.setSpec(vks);
+        physVk_ = vks.size() == 1 ? vks[0] : 0;
+        if (vks.empty()) remapVk_ = 0;
         if (vks.empty()) return "";
         return ensureHook();
     }
+
+    // Remap mode: the user's physical key (one plain key, set with setSpec) is swallowed completely and turned
+    // into virtualVk, a key Discord listens to. virtualVk is down while the user holds the key OR a sound plays,
+    // so the user's own release can never cut a sound, however Discord reads the keyboard. 0 = off. "" = ok.
+    std::string setRemap(int virtualVk) {
+        if (virtualVk == 0) { remapVk_ = 0; cv_.notify_all(); return ""; }
+        if (physVk_ == 0) return "remap mode needs a single plain push-to-talk key (no combination)";
+        if (physVk_ == 0x10 || physVk_ == 0x11 || physVk_ == 0x12 || (physVk_ >= 0xA0 && physVk_ <= 0xA5) || physVk_ == 0x5B || physVk_ == 0x5C)
+            return "remap mode needs a plain key, not Ctrl, Shift, Alt or Win";
+        if (norm(virtualVk) == norm(physVk_)) return "the Discord key must be a different key than your push-to-talk key";
+        std::string err = ensureHook();
+        if (!err.empty()) return err;
+        remapVk_ = virtualVk;
+        startWorker();
+        cv_.notify_all();
+        return "";
+    }
+
+    bool remapping() const { return remapVk_ != 0; }
 
     bool hasSpec() const { return core_.hasSpec(); }
     bool physical() const { return core_.physical(); }
@@ -116,7 +139,7 @@ public:
                 if (writeMute_ && writeMute_(epochMs() + kMuteLeaseMs)) muteWritten_ = true;
                 else muteFailed_ = true;
             }
-            inject(core_.hold(keep));
+            if (!remapVk_) inject(core_.hold(keep));
         }
         cv_.notify_all();
         return "";
@@ -144,6 +167,9 @@ public:
         hookState_ = 0;
         hookThreadId_ = 0;
         core_.setSpec({});
+        if (outDown_) { injectOne(outVk_, false); outDown_ = false; }
+        remapVk_ = 0;
+        physVk_ = 0;
         if (writeMute_ && muteWritten_) writeMute_(0);
         muteWritten_ = false;
         std::lock_guard<std::mutex> lock(m_);
@@ -177,7 +203,7 @@ private:
             until_ = 0;
             muteUntil_ = tickMs() + kMuteAfterReleaseMs;
         }
-        inject(core_.release());
+        if (!remapVk_) inject(core_.release());
         cv_.notify_all();
     }
 
@@ -189,6 +215,11 @@ private:
             // our own injected events return before anything is locked: injecting waits for this hook
             if ((down || up) && k->dwExtraInfo != kMagic) {
                 Manager* m = self();
+                if (m && m->remapVk_ && norm(static_cast<int>(k->vkCode)) == norm(m->physVk_)) {
+                    m->core_.onKey(static_cast<int>(k->vkCode), down);   // only tracks the physical state
+                    m->cv_.notify_all();
+                    return 1;   // Discord never sees the real key, only the remapped one
+                }
                 if (m && m->core_.onKey(static_cast<int>(k->vkCode), down)) {
                     m->scheduleBelt();
                     return 1;  // swallow the user's release while a sound still plays
@@ -260,6 +291,24 @@ private:
                 now = tickMs();
             }
 
+            {   // remap mode: the virtual key follows "user holds the key" OR "a sound plays"
+                const int rv = remapVk_;
+                const bool want = rv != 0 && (holding_ || core_.physical());
+                if (rv != 0 && want != outDown_) {
+                    lk.unlock();
+                    outVk_ = rv;
+                    injectOne(rv, want);
+                    lk.lock();
+                    outDown_ = want;
+                } else if (rv == 0 && outDown_) {
+                    lk.unlock();
+                    injectOne(outVk_, false);
+                    lk.lock();
+                    outDown_ = false;
+                }
+                now = tickMs();
+            }
+
             const bool should = mute_ && (holding_ || now < muteUntil_) && !core_.physical();
             if (should) {
                 if (now - lastLease_ >= kMuteRenewMs || lastLease_ == 0) {
@@ -273,7 +322,7 @@ private:
             }
 
             const bool active = holding_ || beltAt_ != 0 || muteWritten_ || (mute_ && now < muteUntil_);
-            if (active) cv_.wait_for(lk, std::chrono::milliseconds(20));
+            if (active || remapVk_) cv_.wait_for(lk, std::chrono::milliseconds(20));
             else cv_.wait(lk);
         }
         lk.unlock();
@@ -283,6 +332,11 @@ private:
 
     Core core_;
     MuteWriter writeMute_ = nullptr;
+
+    std::atomic<int> remapVk_{0};   // 0 = off
+    int physVk_ = 0;                // the user's physical key when it is a single key
+    bool outDown_ = false;          // remap mode: the virtual key is down right now
+    int outVk_ = 0;
 
     std::mutex op_;       // serializes press/release so a late release never undoes a new hold
     std::mutex m_;        // state below
