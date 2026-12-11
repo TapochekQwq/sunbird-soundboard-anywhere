@@ -471,6 +471,12 @@ __declspec(dllexport) void sba_ptt_spec(const uint8_t* arg, size_t len, Reply re
     say(reply, slot, err.empty() ? "ok" : "error: " + err);
 }
 
+// Reinstalls the keyboard hook (call it after joining a call, so it sits in front of Discord's own hook).
+__declspec(dllexport) void sba_ptt_rehook(const uint8_t*, size_t, Reply reply, void* slot) {
+    const std::string err = g_ptt.rehook();
+    say(reply, slot, err.empty() ? "ok" : "error: " + err);
+}
+
 // arg: virtual-key code of the key Discord listens to ("remap mode", see ptt.h), or "" / "0" = off.
 // Needs sba_ptt_spec with one plain key first.
 __declspec(dllexport) void sba_ptt_remap(const uint8_t* arg, size_t len, Reply reply, void* slot) {

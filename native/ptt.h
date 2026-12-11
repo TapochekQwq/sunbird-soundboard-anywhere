@@ -98,6 +98,17 @@ public:
 
     bool remapping() const { return remapVk_ != 0; }
 
+    // Takes the keyboard hook off and puts it back. Hooks run newest first, so a hook installed after Discord's
+    // own sees the user's key before Discord does (the Vencord version's helper got this by starting on joining a call).
+    std::string rehook() {
+        if (!core_.hasSpec()) return "";
+        if (hookState_ == 2 && hookThreadId_) PostThreadMessageW(hookThreadId_, WM_QUIT, 0, 0);
+        if (hookThread_.joinable()) hookThread_.join();
+        hookState_ = 0;
+        hookThreadId_ = 0;
+        return ensureHook();
+    }
+
     bool hasSpec() const { return core_.hasSpec(); }
     bool physical() const { return core_.physical(); }
     bool hookRunning() const { return hookState_ == 2; }
