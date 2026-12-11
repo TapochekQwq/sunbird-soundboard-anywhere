@@ -8,8 +8,8 @@
 // C:\ProgramData\SoundboardAnywhere\mix.bin, where SoundboardMixer.dll (Equalizer APO, on your microphone) mixes it
 // into the mic. It also holds push-to-talk, plays the sound to you (monitor) and handles the global hotkeys.
 // The URL is pinned to a commit, the hash is checked by Sunbird before the library is loaded.
-const DLL_URL = "https://raw.githubusercontent.com/TapochekQwq/sunbird-soundboard-anywhere/d4b1b007a4e94d402aed1f3cee438d16055a8928/bin/sba_native.dll";
-const DLL_SHA256 = "5f05cd60ac8881f7e2e8dce50200c2f22d04eeb508322c9fe873d42df1aaf352";
+const DLL_URL = "https://raw.githubusercontent.com/TapochekQwq/sunbird-soundboard-anywhere/45dc26d2e7c22decda27925d218550d54b6dfe55/bin/sba_native.dll";
+const DLL_SHA256 = "2c19acf4c6f9ced03e78cd9ef222e874fbc7a028538fcbb4b736d457cc01a94a";
 
 const settings = phoenix.settings.define({
   volume: {
@@ -189,10 +189,30 @@ async function checkMixer() {
 let inVoice = null;
 let selfMute = false;
 let selfDeaf = false;
+let lastChannel = null;
+
+// Hooks run newest first: put ours back after Discord has set up its own on joining a call, so it sees the key first.
+let rehookRun = 0;
+async function rehookAfterJoin() {
+  const run = ++rehookRun;
+  for (const wait of [1500, 3000]) {
+    await phoenix.sleep(wait);
+    if (run !== rehookRun || !pttReady || lib === null) return;
+    try {
+      const answer = await call("sba_ptt_rehook");
+      if (answer !== "ok") phoenix.log.warn("rehook:", answer);
+    } catch (e) {
+      phoenix.log.warn("rehook:", errText(e));
+    }
+  }
+}
 
 function onVoiceState(payload) {
   try {
+    const wasIn = inVoice === true && lastChannel === (payload?.channel_id ?? null);
+    lastChannel = payload?.channel_id ?? null;
     inVoice = !!payload?.channel_id;
+    if (inVoice && !wasIn) void rehookAfterJoin();
     selfMute = !!payload?.self_mute;
     selfDeaf = !!payload?.self_deaf;
     mixerKnownGood = false;

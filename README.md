@@ -49,7 +49,7 @@ Equalizer APO (audiosrv) ── SoundboardMixer.dll (VST2) ── подмеши
 
 CI (`.github/workflows/build.yml`) кросс-компилирует все три DLL под mingw-w64 (libopus 1.5.2 статически). Локально то же самое: см. шаги в workflow. После пересборки `sba_native.dll` положи её в `bin/`, закоммить, и впиши в плагин новый коммит и SHA-256 (`DLL_URL`, `DLL_SHA256`): плагин грузит DLL по ссылке на коммит и Sunbird сверяет хэш.
 
-Текущая `bin/sba_native.dll`: коммит `d4b1b007a4e94d402aed1f3cee438d16055a8928`, SHA-256 `5f05cd60ac8881f7e2e8dce50200c2f22d04eeb508322c9fe873d42df1aaf352`.
+Текущая `bin/sba_native.dll`: коммит `45dc26d2e7c22decda27925d218550d54b6dfe55`, SHA-256 `2c19acf4c6f9ced03e78cd9ef222e874fbc7a028538fcbb4b736d457cc01a94a`.
 
 ## Лицензия
 
