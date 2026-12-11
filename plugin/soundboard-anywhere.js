@@ -8,8 +8,8 @@
 // C:\ProgramData\SoundboardAnywhere\mix.bin, where SoundboardMixer.dll (Equalizer APO, on your microphone) mixes it
 // into the mic. It also holds push-to-talk, plays the sound to you (monitor) and handles the global hotkeys.
 // The URL is pinned to a commit, the hash is checked by Sunbird before the library is loaded.
-const DLL_URL = "https://raw.githubusercontent.com/TapochekQwq/sunbird-soundboard-anywhere/e82f981130e0343fcde8c8be7712b56ef967a108/bin/sba_native.dll";
-const DLL_SHA256 = "f966de529955edb55a3d1c50a7d7b0242a591e8c08ce889dbf6516cb361b08be";
+const DLL_URL = "https://raw.githubusercontent.com/TapochekQwq/sunbird-soundboard-anywhere/d4b1b007a4e94d402aed1f3cee438d16055a8928/bin/sba_native.dll";
+const DLL_SHA256 = "5f05cd60ac8881f7e2e8dce50200c2f22d04eeb508322c9fe873d42df1aaf352";
 
 const settings = phoenix.settings.define({
   volume: {
@@ -92,6 +92,17 @@ const settings = phoenix.settings.define({
       "Only this key is ever looked at, nothing else you type.",
     default: "",
     onChange(v) { void applyPtt({ pttKey: v }); },
+  },
+  pttVirtualKey: {
+    type: "text",
+    title: "Discord key (recommended: your own release never cuts a sound)",
+    description:
+      "Optional, and the most reliable way. Set a key you do not use, for example F13, here, and bind Discord's push-to-talk to THAT key. " +
+      "The plugin then turns your push-to-talk key above into this key itself: Discord only ever sees this key, held while you hold yours or while a sound plays, " +
+      "so letting go of your key can never interrupt a sound. Your own key then no longer reaches other programs while the plugin runs. " +
+      "Needs a single plain key above (no Ctrl+...). Empty = the plugin presses your key itself and swallows your release (works only if Discord reads keys the ordinary way).",
+    default: "",
+    onChange(v) { void applyPtt({ pttVirtualKey: v }); },
   },
   pttKeep: {
     type: "switch",
@@ -259,10 +270,11 @@ function pttActive() {
 async function applyPtt(over = {}) {
   const on = over.ptt ?? settings.ptt;
   const keyText = String(over.pttKey ?? settings.pttKey ?? "").trim();
+  const virtualText = String(over.pttVirtualKey ?? settings.pttVirtualKey ?? "").trim();
   pttReady = false;
   try {
     if (!on || !keyText) {
-      if (lib !== null) await call("sba_ptt_spec", ""); // removes the keyboard hook
+      if (lib !== null) { await call("sba_ptt_remap", ""); await call("sba_ptt_spec", ""); } // removes the keyboard hook
       return;
     }
     const keys = parseKeys(keyText);
@@ -277,6 +289,15 @@ async function applyPtt(over = {}) {
       return;
     }
     pttReady = true;
+    // remap mode (see the setting): the native library swallows the real key and presses the Discord key itself
+    let remapVk = "";
+    if (virtualText) {
+      const vk = parseKeys(virtualText);
+      if (!vk || vk.length !== 1) say(`unknown Discord key "${virtualText}", remap mode is off. Examples: F13, F14`);
+      else remapVk = String(vk[0]);
+    }
+    const remapAnswer = await call("sba_ptt_remap", remapVk);
+    if (remapAnswer !== "ok") say("remap mode is off: " + remapAnswer.replace(/^error:\s*/, ""));
   } catch (e) {
     phoenix.log.warn("push-to-talk:", errText(e));
     if (!pttWarned) {
