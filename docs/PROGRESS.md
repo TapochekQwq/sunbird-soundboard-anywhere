@@ -7,3 +7,4 @@
 - [x] Этап 5 (частично): CI сборки DLL, DLL в `bin/`, инструкция
 - [ ] Проверка на живом Windows + Sunbird (ничего из этого не запускалось на Windows при написании)
 - [ ] Релиз и запись в `external.json` каталога плагинов (по желанию)
+- [x] PhoeCord: WASM-плагин `soundboard_anywhere` + `sba-helper.exe` (трей), см. `phoecord/README.md` (на живом PhoeCord не проверено)

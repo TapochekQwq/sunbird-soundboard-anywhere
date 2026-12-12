@@ -1,0 +1,26 @@
+# Add this to PhoeCord's config.toml (`phoecord paths` shows where it is). Every key is optional.
+[plugins.soundboard_anywhere]
+enabled = true
+
+volume = 80                  # sound volume for others, 0 to 100
+route = "always"             # Discord's own soundboard button: "always" (through the microphone), "fallback" (only when Discord refuses), "never"
+notify = true                # desktop notification when a sound is refused (not in a call, muted ...)
+allow_without_voice = false  # play sounds and hotkeys when not in a voice channel
+refuse_muted = true          # do not play while muted or deafened in Discord
+
+monitor = false              # also play the sound to yourself (Windows default output)
+monitor_volume = 50
+
+ptt = false                  # hold push-to-talk while a sound plays (Discord in Push to Talk mode)
+ptt_key = ""                 # your push-to-talk key: F13, Ctrl+Shift+P, Numpad0, 0x75 ...
+ptt_virtual_key = ""         # recommended with ptt: a key you do not have, e.g. "F13"; bind Discord's push-to-talk to THAT key
+ptt_keep = true              # keep it held until the sound ends even if you let go of your key
+ptt_mute = false             # silence the real microphone while a sound plays (needs SoundboardGate, see apo\install.ps1 -MicGate)
+ptt_lead = 100               # ms to wait after pressing the key before the sound starts
+ptt_tail = 150               # ms to keep the key held after the sound ends
+ptt_outside_voice = false    # also press push-to-talk for sounds played outside a call
+
+# Global hotkeys (work in any app): "<keys> = <sound name or sound id>"
+hotkeys = [
+    # "Ctrl+Alt+1 = airhorn",
+]

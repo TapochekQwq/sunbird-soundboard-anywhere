@@ -2,7 +2,7 @@ name: build
 on:
   push:
     branches: [main]
-    paths: ["native/**", "apo/**", ".github/workflows/build.yml"]
+    paths: ["native/**", "apo/**", "phoecord/**", ".github/workflows/build.yml"]
   pull_request:
   workflow_dispatch:
 
@@ -40,6 +40,9 @@ jobs:
           x86_64-w64-mingw32-g++-posix -O2 -std=c++17 -Wall -Wextra -shared -static -static-libgcc -static-libstdc++ \
             -Iopus-install/include/opus -Iopus-install/include native/sba_native.cpp out/stb_vorbis.o \
             opus-install/lib/libopus.a -lwinhttp -lwinmm -s -o out/sba_native.dll
+          x86_64-w64-mingw32-g++-posix -O2 -std=c++17 -Wall -Wextra -mwindows -static -static-libgcc -static-libstdc++ \
+            -Iopus-install/include/opus -Iopus-install/include phoecord/helper/sba_helper.cpp out/stb_vorbis.o \
+            opus-install/lib/libopus.a -lwinhttp -lwinmm -lshell32 -ladvapi32 -s -o out/sba-helper.exe
           make -C apo CXX=x86_64-w64-mingw32-g++-posix
           cp apo/SoundboardMixer.dll apo/SoundboardGate.dll out/
           sha256sum out/*.dll | tee out/SHA256SUMS
@@ -47,3 +50,22 @@ jobs:
         with:
           name: windows-dlls
           path: out/*
+
+  phoecord-plugin:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: phoecord/plugin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phoecord-plugin
+          path: |
+            phoecord/plugin/plugin.wasm
+            phoecord/plugin/plugin.toml

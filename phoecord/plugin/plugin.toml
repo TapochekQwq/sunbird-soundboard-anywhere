@@ -1,0 +1,24 @@
+id = "soundboard_anywhere"
+name = "SoundboardAnywhere"
+version = "0.1.0"
+description = "Plays soundboard sounds into your real microphone (Equalizer APO, Windows) through the sba-helper program"
+authors = ["MagicKey08", "yash", "TapochekQwq"]
+layers = ["network"]
+api = 1
+
+events = [
+    "rest_request:POST /channels/*/send-soundboard-sound",
+    "rest_response:POST /channels/*/send-soundboard-sound",
+    "rest_request:POST /interactions",
+    "rest_response:GET /channels/*/application-commands/search",
+    "rest_response:GET /channels/*/application-command-index",
+    "rest_response:GET /guilds/*/application-command-index",
+    "rest_response:GET /users/@me/application-command-index",
+    "send:4",
+    "dispatch:READY",
+    "dispatch:PHOECORD_TIMER",
+]
+
+# data: orders for the helper program (commands.log); rest: reads sound lists (GET only);
+# guilds: which server a channel belongs to; emit_dispatch: the local answer to /sb; notify: refusals.
+rights = ["data", "rest", "guilds", "emit_dispatch", "notify"]
