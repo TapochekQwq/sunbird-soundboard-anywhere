@@ -1,17 +1,67 @@
-// @description SoundboardAnywhere: моно через Equalizer APO, PTT на F23 и глобальные клавиши
-// @version 3.0.0
+// @description SoundboardAnywhere: моно через Equalizer APO, PTT, звуки серверов и глобальные клавиши
+// @version 3.1.0
 // @author MagicKey08, yash, TapochekQwq
 // @platform windows-x86_64
-// @permissions discord-write native global-shortcuts
+// @permissions discord-read discord-write gateway-send native global-shortcuts
 
 (() => {
-  const hash = "f34147317cb98a53d2e91c9f5c7c3416982057c264d5119b5447d26e531cf6f9";
-  const url = "https://github.com/TapochekQwq/sunbird-soundboard-anywhere/releases/download/v3.0.0-prototype/sba_native.dll";
+  const hash = "fba96617a019a4dc27aa03efd2c0e0b96410d51e301d30a6c70f999c5de7a706";
+  const url = "https://github.com/TapochekQwq/sunbird-soundboard-anywhere/releases/download/v3.1.0/sba_native.dll";
   const report = text => phoenix.log.info("[SBA]", text);
   const show = text => phoenix.ui.toast("SBA: " + text);
   let library, lastSound, closed = false, run = 0;
   const registrations = new Map();
+  const sounds = new Map();
+  let warnedAt = 0;
   const valid = id => typeof id === "string" && /^\d{1,20}$/.test(id);
+  let voice, activeSpec = "", routeInfo, voiceEpoch = 0, account = 0;
+  const loaded = new Set();
+  const modifiers = { ctrl:162, control:162, lctrl:162, rctrl:163, shift:160, lshift:160,
+    rshift:161, alt:164, lalt:164, ralt:165, altgr:165, win:91, meta:91, super:91, cmd:91 };
+  const named = { space:32, tab:9, enter:13, return:13, backspace:8, escape:27, esc:27,
+    capslock:20, insert:45, delete:46, home:36, end:35, pageup:33, pagedown:34,
+    up:38, down:40, left:37, right:39, numpadmultiply:106, numpadadd:107,
+    numpadsubtract:109, numpaddecimal:110, numpaddivide:111, scrolllock:145,
+    pause:19, printscreen:44, numlock:144, backquote:192, tilde:192, minus:189,
+    equal:187, plus:187, bracketleft:219, bracketright:221, backslash:220,
+    semicolon:186, quote:222, comma:188, period:190, slash:191 };
+
+  function vk(text) {
+    const key = text.trim().toLowerCase();
+    if (/^0x[0-9a-f]{1,2}$/.test(key)) return Number(key);
+    if (/^[a-z0-9]$/.test(key)) return key.toUpperCase().charCodeAt(0);
+    if (/^f([1-9]|1\d|2[0-4])$/.test(key)) return 111 + Number(key.slice(1));
+    if (/^(numpad|num)\d$/.test(key)) return 96 + Number(key.slice(-1));
+    return modifiers[key] ?? named[key];
+  }
+
+  function keySpec(text) {
+    const keys = text.split("+").map(vk);
+    const mod = key => [16,17,18,91,92,160,161,162,163,164,165].includes(key);
+    if (keys.some(k => !Number.isInteger(k) || k < 7 || k > 254) ||
+        keys.filter(k => !mod(k)).length > 1 || new Set(keys).size !== keys.length) return "";
+    return keys.sort((a,b) => Number(mod(b)) - Number(mod(a))).join(" ");
+  }
+
+  function setKey(key) {
+    if (library === undefined) return false;
+    const spec = keySpec(key);
+    if (!spec) { show("Неизвестная клавиша PTT"); return false; }
+    if (spec === activeSpec) return true;
+    const result = call("sba_ptt_spec", spec);
+    activeSpec = result === "ok" ? spec : "";
+    if (!activeSpec) show(result);
+    return !!activeSpec;
+  }
+
+  function conflicts(key) {
+    return keySpec(settings.pttKey).split(" ").includes(String(vk(key)));
+  }
+
+  function stop() {
+    ++run;
+    return call("sba_stop");
+  }
 
   function call(name, arg = "") {
     if (closed || library === undefined) return "error: DLL не загружена";
@@ -25,25 +75,49 @@
   function status() {
     const result = call("sba_status");
     report(result);
+    report(voice === undefined ? "voice-unknown" : !voice.channel ? "voice-out" :
+      voice.blocked ? "voice-muted" : "voice-in");
     show(result);
   }
 
   const settings = phoenix.settings.define({
-    mixer: { type: "button", title: "Проверить микшер и F23", onPress: status },
+    mixer: { type: "button", title: "Проверить микшер и PTT", onPress: status },
     tone: { type: "button", title: "Тест mix.bin: 0,5 с без PTT", onPress: () => show(call("sba_tone")) },
-    hold: { type: "button", title: "Тест F23: 3 с без звука", onPress() {
-      show(call("sba_ptt_hold", `1\t${settings.gate ? 1 : 0}\t3000`));
+    pttKey: { type: "text", title: "Клавиша PTT в Discord", default: "F23",
+      description: "F23, Ctrl+Shift+P, Numpad0 или 0x75. Enter для сохранения.",
+      onChange(key) { stop(); setKey(key); } },
+    pttEnabled: { type: "switch", title: "Удерживать PTT для звуков в звонке", default: true,
+      description: "При голосовой активации выключи. Вне звонка действует отдельный переключатель." },
+    keep: { type: "switch", title: "Удерживать PTT после моего отпускания до конца звука", default: true },
+    lead: { type: "slider", title: "Пауза после нажатия PTT, мс", min: 0, max: 300, step: 5, default: 120 },
+    tail: { type: "slider", title: "Удерживать после звука, мс", min: 0, max: 500, step: 5, default: 150 },
+    hold: { type: "button", title: "Тест PTT: 3 с без звука", onPress() {
+      if (setKey(settings.pttKey)) show(call("sba_ptt_hold", `${+settings.keep}\t${+settings.gate}\t3000`));
     }},
     stop: { type: "button", title: "Остановить звук и программное PTT", onPress() {
-      ++run;
-      show(call("sba_stop"));
+      show(stop());
     }},
-    gate: { type: "switch", title: "Глушить микрофон, пока я не держу F23",
+    gate: { type: "switch", title: "Глушить микрофон, пока я не держу PTT",
       description: "Требуется SoundboardGate перед SoundboardMixer.", default: false },
     volume: { type: "slider", title: "Громкость звука, %", min: 0, max: 100, step: 1, default: 75 },
+    monitor: { type: "switch", title: "Слышать звук у себя", default: false,
+      description: "Выход Windows по умолчанию. Отключи, если уже слушаешь свой микрофон." },
+    monitorVolume: { type: "slider", title: "Громкость у себя, %", min: 0, max: 100, step: 1, default: 50 },
+    outside: { type: "switch", title: "Играть через микрофон вне звонка", default: false },
+    outsidePtt: { type: "switch", title: "Нажимать PTT и вне звонка", default: false,
+      description: "Для других игр и программ. Требует разрешить звуки вне звонка." },
+    unknownVoice: { type: "select", title: "Пока Sunbird не видел изменения звонка", default: "legacy",
+      options: [{ value: "legacy", label: "Как 3.0: использовать настройки звонка" },
+        { value: "outside", label: "Считать, что я вне звонка" }] },
+    routing: { type: "select", title: "Маршрут звука", default: "always", options: [
+      { value: "always", label: "Всегда микрофон" },
+      { value: "fallback", label: "Discord, если доступен, иначе микрофон" }
+    ], onChange(value) { if (value === "fallback") void refreshRoute(); } },
+    notify: { type: "switch", title: "Показывать маршрут и причину", default: false },
+    catalog: { type: "button", title: "Саундборд: стандартные звуки и серверы", onPress: () => void catalog() },
     sound: { type: "text", title: "ID звука для привязки",
       description: "Оставь пустым для последнего нажатого звука. Для ID нажми Enter.", default: "" },
-    test: { type: "button", title: "Воспроизвести выбранный звук", onPress: () => play(selected()) },
+    test: { type: "button", title: "Воспроизвести выбранный звук", onPress() { trigger(selected()); } },
     bind: { type: "button", title: "Записать глобальный бинд для звука", onPress: () => void record() },
     list: { type: "button", title: "Глобальные бинды: проверить или удалить", onPress: menu }
   });
@@ -52,10 +126,231 @@
     return (settings.sound || "").trim() || lastSound;
   }
 
+  async function get(path) {
+    const res = await phoenix.discord.get(path);
+    if (!res.ok) throw Error("discord-read");
+    return res.json();
+  }
+
+  function remember(data, guild) {
+    loaded.add(guild);
+    const ids = [];
+    for (const s of Array.isArray(data) ? data : data?.items || []) {
+      if (!valid(s.sound_id)) continue;
+      const volume = Number.isFinite(s.volume) ? Math.max(0, Math.min(1, s.volume)) : 1;
+      sounds.set(s.sound_id, { guild, volume, name: String(s.name || s.sound_id), available: s.available !== false });
+      ids.push(s.sound_id);
+    }
+    return ids;
+  }
+
+  async function loadSounds(guild) {
+    const owner = account;
+    const data = await get(guild === "0" ? "/soundboard-default-sounds" : `/guilds/${guild}/soundboard-sounds`);
+    if (closed || owner !== account) return [];
+    return remember(data, guild);
+  }
+
+  // Keep only sound metadata, never an entire API response.
+  phoenix.discord.onResponse({ method: "GET", pathSuffix: "/soundboard-sounds" }, res => {
+    const match = /^\/guilds\/(\d+)\/soundboard-sounds$/.exec(res.path);
+    if (match && res.status === 200) remember(res.json(), match[1]);
+  });
+  phoenix.discord.onResponse({ method: "GET", pathSuffix: "/soundboard-default-sounds" }, res => {
+    if (res.status === 200) remember(res.json(), "0");
+  });
+
+  async function catalog() {
+    const owner = account;
+    const options = [{ value: "0", label: "Стандартные звуки" }];
+    const here = phoenix.here?.()?.guildId;
+    if (valid(here)) options.push({ value: here, label: "Открытый сервер" });
+    try {
+      const guilds = await get("/users/@me/guilds?limit=200");
+      if (!Array.isArray(guilds)) throw Error("guild-list");
+      for (const g of guilds) {
+        if (valid(g.id) && g.id !== here) options.push({ value: g.id, label: g.name });
+      }
+    } catch { show("Список серверов недоступен"); }
+    if (closed || owner !== account) return;
+    let guild = options[0].value;
+    phoenix.ui.openPage({ title: "Саундборд", sections: [
+      { type: "select", title: "Источник", options, value: guild, onChange(value) { guild = value; } },
+      { type: "buttons", buttons: [{ label: "Открыть звуки", onPress: () => void soundPage(guild) }] }
+    ]});
+  }
+
+  async function soundPage(guild) {
+    const owner = account;
+    try {
+      const ids = await loadSounds(guild);
+      if (closed || owner !== account) return;
+      if (!ids.length) return show("Нет доступных звуков");
+      let id = ids[0];
+      const options = ids.map(value => ({ value, label: sounds.get(value).name }));
+      phoenix.ui.openPage({ title: "Звуки", sections: [
+        { type: "select", title: "Звук", options, value: id, onChange(value) { id = value; } },
+        { type: "buttons", buttons: [
+          { label: "Играть", onPress() { lastSound = id; trigger(id); } },
+          { label: "Выбрать для бинда", onPress() {
+            lastSound = id;
+            show("Очисти поле ID и нажми «Записать глобальный бинд» в настройках");
+          }}
+        ]}
+      ]});
+    } catch { show("Не удалось прочитать звуки. Можно использовать ID."); }
+  }
+
+  try {
+    phoenix.ui.addAccountButton?.({
+      label: "SoundboardAnywhere",
+      icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M2 9h3v6H2zM7 5h3v14H7zM12 2h3v20h-3zM17 7h3v10h-3z"/></svg>',
+      onPress: () => void catalog()
+    });
+  } catch { report("account-button-unavailable"); }
+
+  // Resolve @everyone, role union, then explicit member overrides. QuickJS
+  // numbers cannot combine permission masks above bit 31 with bitwise operators.
+  function permissions(guild, member, channel, user) {
+    if (guild.owner_id === user) return -1n;
+    const roles = new Set([guild.id, ...member.roles]);
+    let bits = 0n;
+    for (const id of roles) bits |= BigInt(guild.roles.find(r => r.id === id).permissions);
+    if (bits & 8n) return -1n;
+    const overwrites = channel.permission_overwrites;
+    for (const matches of [
+      o => o.type === 0 && o.id === guild.id,
+      o => o.type === 0 && o.id !== guild.id && roles.has(o.id),
+      o => o.type === 1 && o.id === user
+    ]) {
+      let allow = 0n, deny = 0n;
+      for (const o of overwrites) {
+        if (matches(o)) { allow |= BigInt(o.allow); deny |= BigInt(o.deny); }
+      }
+      bits = (bits & ~deny) | allow;
+    }
+    return bits;
+  }
+
+  // Never wait for another Discord request inside the POST interceptor.
+  let refreshing;
+  async function refreshRoute() {
+    const epoch = voiceEpoch;
+    const channel = voice?.channel;
+    if (!valid(channel) || refreshing === epoch) return;
+    refreshing = epoch;
+    try {
+      const ch = /** @type {Phoenix.Channel} */ (await get(`/channels/${channel}`));
+      const me = await phoenix.discord.me();
+      if (!valid(me?.id) || ch.id !== channel) return;
+      let bits = -1n;
+      const guild = ch.guild_id;
+      if (epoch !== voiceEpoch || closed) return;
+      for (const source of ["0", guild]) {
+        if (valid(source) && !loaded.has(source)) void loadSounds(source).catch(() => {});
+      }
+      if (valid(guild) && ch.type !== 13) {
+        const [info, member] = await Promise.all([
+          get(`/guilds/${guild}`), get(`/users/@me/guilds/${guild}/member`)
+        ]);
+        bits = permissions(info, member, ch, me.id);
+      } else if (![1,3,13].includes(ch.type)) return;
+      if (epoch === voiceEpoch && !closed) routeInfo = {
+        channel, guild, stage: ch.type === 13, nitro: [1,2].includes(me.premium_type),
+        board: !!(bits & (1n << 42n)), external: !!(bits & (1n << 45n)), at: Date.now()
+      };
+    } catch { report("route-unknown"); }
+    finally { if (refreshing === epoch) refreshing = undefined; }
+  }
+
+  function updateVoice(state) {
+    if (state.channel_id !== null && !valid(state.channel_id)) return;
+    const next = { channel: state.channel_id, blocked: !!(state.self_mute || state.self_deaf) };
+    const changed = next.channel !== voice?.channel;
+    voice = next;
+    if (changed) {
+      ++voiceEpoch;
+      routeInfo = undefined;
+      warnedAt = 0;
+      if (!next.channel || run) stop();
+      if (!next.channel && !settings.outsidePtt && activeSpec) {
+        call("sba_ptt_spec", "");
+        activeSpec = "";
+      }
+      if (next.channel && settings.pttEnabled) setKey(settings.pttKey);
+      if (settings.routing === "fallback") void refreshRoute();
+    } else if (next.blocked) stop();
+  }
+
+  try { phoenix.gateway.onSend(4, payload => { updateVoice(payload); }); }
+  catch { report("voice-unavailable"); }
+  phoenix.onAccountSwitch?.(() => {
+    ++account;
+    ++voiceEpoch;
+    stop();
+    sounds.clear();
+    loaded.clear();
+    voice = routeInfo = lastSound = undefined;
+  });
+
+  function reason(id, channel) {
+    if (settings.routing !== "fallback") return "выбран микрофон";
+    if (!channel) return "нет подтверждённого звонка";
+    const r = routeInfo;
+    if (!r || r.channel !== channel || Date.now() - r.at > 60000) {
+      void refreshRoute();
+      return "права пока неизвестны";
+    }
+    if (r.stage) return "сцена";
+    if (!r.board) return "нет права на саундборд";
+    const sound = sounds.get(id);
+    if (!valid(sound?.guild)) return "источник неизвестен";
+    if (sound.available === false) return "звук недоступен в Discord";
+    if (sound.guild !== "0" && sound.guild !== r.guild) {
+      if (!r.nitro) return "нет подтверждённого Nitro";
+      if (!r.external) return "запрещены внешние звуки";
+    }
+    return "";
+  }
+
+  function route(why) {
+    if (settings.notify) show(why ? `Микрофон: ${why}` : "Discord: звук разрешён");
+  }
+
+  function trigger(id, entry) {
+    if (!valid(id)) return show("Выбери звук в саундборде или введи его ID");
+    if (!sounds.has(id) && entry) sounds.set(id, { guild: entry.guild, volume: entry.volume });
+    const channel = voice?.channel;
+    const why = reason(id, channel);
+    route(why);
+    if (why) return play(id);
+    const body = { sound_id: id };
+    const guild = sounds.get(id).guild;
+    if (guild !== "0" && guild !== routeInfo.guild) body.source_guild_id = guild;
+    const epoch = voiceEpoch;
+    const ticket = run;
+    phoenix.discord.post(`/channels/${channel}/send-soundboard-sound`, body).then(res => {
+      if (closed || epoch !== voiceEpoch || ticket !== run || res.ok) return;
+      if ([403,404].includes(res.status)) {
+        route(`Discord отказал (${res.status})`);
+        play(id);
+      } else show(`Discord: ошибка ${res.status}`);
+    }).catch(() => show("Нет подтверждения от Discord"));
+  }
+
   function play(id) {
     if (!valid(id)) return show("Выбери звук в саундборде или введи его ID");
+    const outside = voice ? !voice.channel : settings.unknownVoice === "outside";
+    if (outside && !settings.outside) return show("Сначала подключись к голосовому каналу");
+    if (voice?.channel && voice.blocked) return show("В Discord включён mute или deaf");
+    const ptt = outside ? settings.outsidePtt : settings.pttEnabled;
+    if (ptt && !setKey(settings.pttKey)) return;
     const cdn = "https://cdn.discordapp.com/soundboard-sounds/" + id;
-    const result = call("sba_play", [settings.volume / 100, cdn, 1, 1, +settings.gate, 120, 150].join("\t"));
+    const own = sounds.get(id)?.volume ?? 1;
+    const config = call("sba_config", `monitor\t${+settings.monitor}\nmonitorVolume\t${settings.monitorVolume}`);
+    if (config !== "ok") return show(config);
+    const result = call("sba_play", [own * settings.volume / 100, cdn, +ptt, +settings.keep,
+      +(ptt && settings.gate), settings.lead, settings.tail, own].join("\t"));
     if (result !== "ok") return show(result);
     void check(++run);
   }
@@ -68,6 +363,10 @@
       if (state.endsWith("last=loading")) continue;
       report(state);
       if (state.includes("error")) show(state);
+      else if (state.includes("mixer=0") && Date.now() - warnedAt > 60000) {
+        warnedAt = Date.now();
+        show("Нет сигнала от Mixer. Проверь, открыт ли микрофон и включён ли Equalizer APO.");
+      }
       return;
     }
     show("Нет подтверждения записи в mix.bin");
@@ -80,6 +379,11 @@
       report(match ? "sound-request" : "unknown-sound-format");
       if (match) {
         lastSound = match[1] || match[2];
+        const guild = /"source_guild_id"\s*:\s*"?(\d{1,20})"?\s*[,}]/.exec(req.body)?.[1];
+        if (guild && !sounds.has(lastSound)) sounds.set(lastSound, { guild });
+        const why = reason(lastSound, req.path?.split("/")[2]);
+        route(why);
+        if (!why) return;
         play(lastSound);
       } else show("Не распознан ID звука");
       return { response: { status: 204, body: "" } };
@@ -92,7 +396,7 @@
   function register(entry) {
     const { shortcut, id } = entry;
     const name = label(shortcut);
-    if (!valid(id) || shortcut.key.toLowerCase() === "f23") return;
+    if (!valid(id)) return;
     const current = registrations.get(name);
     if (current) {
       current.entry = entry;
@@ -100,8 +404,9 @@
     }
     const item = { entry };
     item.remove = phoenix.ui.addGlobalShortcut({ ...shortcut, run() {
+      if (conflicts(shortcut.key)) return;
       report("global-press");
-      play(item.entry.id);
+      trigger(item.entry.id, item.entry);
     }});
     registrations.set(name, item);
   }
@@ -116,8 +421,9 @@
     try {
       const shortcut = await phoenix.ui.recordShortcut();
       if (closed || !shortcut) return;
-      if (shortcut.key.toLowerCase() === "f23") return show("F23 занята PTT");
-      register({ shortcut, id });
+      if (conflicts(shortcut.key)) return show("Клавиша занята PTT");
+      const sound = sounds.get(id);
+      register({ shortcut, id, guild: sound?.guild, volume: sound?.volume });
       save();
       show(`${label(shortcut)} → ${id}`);
     } catch {
@@ -126,10 +432,11 @@
   }
 
   function menu() {
+    /** @type {Phoenix.PageSection[]} */
     const sections = Array.from(registrations, ([name, item]) => ({
-      type: "buttons", title: `${name} → ${item.entry.id}`,
+      type: /** @type {const} */ ("buttons"), title: `${name} → ${item.entry.id}`,
       buttons: [
-        { label: "Воспроизвести", onPress: () => play(item.entry.id) },
+        { label: "Воспроизвести", onPress: () => trigger(item.entry.id, item.entry) },
         { label: "Удалить", danger: true, onPress() {
           item.remove();
           registrations.delete(name);
@@ -150,12 +457,11 @@
   phoenix.native.load(url, hash).then(id => {
     if (closed) return;
     library = id;
-    if (call("sba_ptt_spec", "134") !== "ok") {
-      library = undefined;
-      return report("f23-hook-error");
-    }
+    if (!setKey(settings.pttKey)) report("ptt-hook-error");
     report("native-ready");
-    for (const entry of phoenix.storage.get("bindings-v3") || []) {
+    const entries = phoenix.storage.get("bindings-v3");
+    if (!Array.isArray(entries)) return;
+    for (const entry of entries) {
       try { register(entry); } catch { report("shortcut-unavailable"); }
     }
   }).catch(() => report("native-pending-or-load-error"));
