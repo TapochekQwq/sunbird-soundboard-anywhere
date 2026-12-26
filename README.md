@@ -13,9 +13,8 @@ SoundboardMixer.dll. Программный PTT: F23 за 120 мс до звук
 
 ## Установка
 
-1. Открой [Actions → build](https://github.com/TapochekQwq/sunbird-soundboard-anywhere/actions/workflows/build.yml),
-   выбери успешную сборку `main`, скачай **SoundboardAnywhere-Windows-x64** и распакуй.
-   Нужны JS и DLL **одной сборки**. В исходном JS ещё нет хеша. Старые `bin/`,
+1. Войди в GitHub, открой [прототип 3.0.0](https://github.com/TapochekQwq/sunbird-soundboard-anywhere/releases/tag/v3.0.0-prototype),
+   скачай **SoundboardAnywhere-Windows-x64.zip** и распакуй. Нужны JS и DLL **одной сборки**. Старые `bin/`,
    `docs/PORTING.md`, `docs/PROGRESS.md` и PhoeCord относятся к предыдущим вариантам.
 2. Если тот же Mixer из Vencord уже установлен, оставь его. Отключи прежний плагин,
    чтобы у `mix.bin` был один писатель. Для новой установки в Configurator Equalizer APO
@@ -34,8 +33,8 @@ SoundboardMixer.dll. Программный PTT: F23 за 120 мс до звук
    У каналов Discord она может быть в `…-PhoenixData\sunbird` или `…\phoenix\sunbird`.
    Скопируй туда папку `native` из артефакта с объединением содержимого. Должно получиться
    `sunbird\native\<64 шестнадцатеричных символа>.dll`. Не переименовывай DLL.
-   Sunbird сначала проверяет локальный кэш по SHA-256. Workflow не публикует DLL по URL,
-   из приватного репозитория без авторизации загрузчик её не скачает.
+   Sunbird сначала проверяет локальный кэш по SHA-256. Из приватного репозитория
+   без авторизации загрузчик DLL не скачает.
 4. Запусти через Sunbird. Settings → Sunbird → Plugins → + File →
    `soundboard-anywhere.js` из артефакта. Разреши native и конкретную DLL.
    Разрешение `discord-write` нужно для перехвата POST, `global-shortcuts` для биндов.
@@ -80,5 +79,22 @@ SoundboardMixer.dll. Программный PTT: F23 за 120 мс до звук
 теста и описания поведения индикатора. Не присылай записи, общий лог, сообщения,
 секреты и дампы. Для удаления отключи и удали плагин, закрой Phoenix и удали только
 скопированную DLL. Если Mixer нужен Vencord, оставь APO на месте.
+
+## Повторная сборка
+
+Для первого прототипа [Actions](https://github.com/TapochekQwq/sunbird-soundboard-anywhere/actions/runs/51991335884)
+скомпилировал DLL, но загрузка артефакта прервалась из-за квоты хранилища.
+В релизе DLL из локальной кросс-сборки MinGW-w64 с libopus 1.5.2 из тех же исходников.
+
+Actions → build → Run workflow на `main` собирает все три DLL и запускает тест
+логики PTT. Скачай `windows-dlls` и распакуй. Из корня соответствующей ревизии
+выполни `python plugin/package.py путь/к/windows-dlls`. Скрипт проверит контрольные
+суммы, подставит хеш в JS и создаст установочный ZIP. Тесты JS и микшера отдельно:
+
+```sh
+node plugin/test.cjs
+g++ -std=c++17 native/tests/mixer_test.cpp -o mixer_test
+./mixer_test
+```
 
 GPL-3.0-or-later. Оригинал: MagicKey08, yash. Декодеры: dr_mp3, stb_vorbis, libopus.

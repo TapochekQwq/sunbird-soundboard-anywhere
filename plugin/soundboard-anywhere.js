@@ -5,8 +5,8 @@
 // @permissions discord-write native global-shortcuts
 
 (() => {
-  const hash = "__DLL_SHA256__";
-  const url = "https://github.com/TapochekQwq/sunbird-soundboard-anywhere/releases/download/__COMMIT__/sba_native.dll";
+  const hash = "f34147317cb98a53d2e91c9f5c7c3416982057c264d5119b5447d26e531cf6f9";
+  const url = "https://github.com/TapochekQwq/sunbird-soundboard-anywhere/releases/download/v3.0.0-prototype/sba_native.dll";
   const report = text => phoenix.log.info("[SBA]", text);
   const show = text => phoenix.ui.toast("SBA: " + text);
   let library, lastSound, closed = false, run = 0;
