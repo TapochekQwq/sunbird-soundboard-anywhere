@@ -1,5 +1,5 @@
 // @description SoundboardAnywhere: моно через Equalizer APO, PTT, звуки серверов и глобальные клавиши
-// @version 3.1.0
+// @version 3.1.1
 // @author MagicKey08, yash, TapochekQwq
 // @platform windows-x86_64
 // @permissions discord-read discord-write gateway-send native global-shortcuts
@@ -80,7 +80,8 @@
     show(result);
   }
 
-  const settings = phoenix.settings.define({
+  /** @satisfies {Record<string, Phoenix.SettingSpec>} */
+  const controls = {
     mixer: { type: "button", title: "Проверить микшер и PTT", onPress: status },
     tone: { type: "button", title: "Тест mix.bin: 0,5 с без PTT", onPress: () => show(call("sba_tone")) },
     pttKey: { type: "text", title: "Клавиша PTT в Discord", default: "F23",
@@ -120,7 +121,95 @@
     test: { type: "button", title: "Воспроизвести выбранный звук", onPress() { trigger(selected()); } },
     bind: { type: "button", title: "Записать глобальный бинд для звука", onPress: () => void record() },
     list: { type: "button", title: "Глобальные бинды: проверить или удалить", onPress: menu }
+  };
+
+  // define() replaces a plugin's schema. Its getters look up the current
+  // definition by key, so take a snapshot before installing the compact page.
+  const storageKey = "preferences-v1";
+  function readPreferences() {
+    const preferences = Object.entries(controls).filter(([, spec]) => spec.type !== "button");
+    const saved = phoenix.storage.get(storageKey);
+    const values = saved && typeof saved === "object" ? saved :
+      phoenix.settings.define(Object.fromEntries(preferences));
+    const result = {};
+    for (const [key, spec] of preferences) {
+      const value = values[key];
+      if ("default" in spec) result[key] = typeof value === typeof spec.default ? value : spec.default;
+    }
+    return result;
+  }
+  const settings = readPreferences();
+  const groups = {
+    audio: ["Звук", "volume", "monitor", "monitorVolume", "tone", "mixer"],
+    ptt: ["PTT", "pttKey", "pttEnabled", "keep", "lead", "tail", "gate", "hold"],
+    route: ["Маршрут и звонки", "outside", "outsidePtt", "unknownVoice", "routing", "notify"],
+    sound: ["Выбор звука", "sound", "test"]
+  };
+
+  function commitValue(key, value) {
+    phoenix.storage.set(storageKey, { ...settings, [key]: value });
+    settings[key] = value;
+    controls[key].onChange?.(value);
+  }
+
+  function editValue(group, key) {
+    const spec = controls[key];
+    const numeric = spec.type === "slider";
+    let draft = String(settings[key]);
+    report(`ui:edit:${key}`);
+    phoenix.ui.openPage({ title: spec.title, sections: [
+      { type: "field", title: numeric ? `${spec.min}–${spec.max}` : spec.title,
+        description: spec.description, value: draft, onInput(text) { draft = text; } },
+      { type: "buttons", buttons: [
+        { label: "Сохранить", onPress() {
+          const text = draft.trim();
+          if (numeric && (!/^\d+$/.test(text) || Number(text) < spec.min || Number(text) > spec.max))
+            return show(`Введи целое число от ${spec.min} до ${spec.max}`);
+          if (key === "pttKey" && !keySpec(text)) return show("Неизвестная клавиша PTT");
+          if (key === "sound" && text && !valid(text)) return show("Введи ID или оставь поле пустым");
+          commitValue(key, numeric ? Number(text) : text);
+          openGroup(group);
+        }},
+        { label: "Отмена", onPress: () => openGroup(group) }
+      ]}
+    ]});
+  }
+
+  function openGroup(group) {
+    const [title, ...keys] = groups[group];
+    report(`ui:group:${group}`);
+    /** @type {Phoenix.PageSection[]} */
+    const sections = [];
+    for (const key of keys) {
+      const spec = controls[key];
+      if (spec.type === "button") {
+        sections.push({ type: "buttons", buttons: [{ label: spec.title, onPress: spec.onPress }] });
+        continue;
+      }
+      const value = settings[key];
+      const toggle = spec.type === "switch";
+      const choices = spec.options;
+      const label = toggle ? (value ? "Вкл." : "Выкл.") :
+        choices?.find(option => option.value === value)?.label ?? (String(value) || "Последний звук");
+      sections.push({ type: "buttons", title: spec.title, buttons: [{ label, onPress() {
+        if (!toggle && !choices) return editValue(group, key);
+        const next = toggle ? !value : choices[(choices.findIndex(o => o.value === value) + 1) % choices.length].value;
+        commitValue(key, next);
+        openGroup(group);
+      }}] });
+    }
+    phoenix.ui.openPage({ title, sections });
+  }
+
+  // Only a direct settings button arms recordShortcut on Windows.
+  phoenix.settings.define({
+    audio: { type: "button", title: "Звук и микшер", onPress: () => openGroup("audio") },
+    ptt: { type: "button", title: "Push-to-talk", onPress: () => openGroup("ptt") },
+    route: { type: "button", title: "Маршрут и звонки", onPress: () => openGroup("route") },
+    choose: { type: "button", title: "ID звука и проверка", onPress: () => openGroup("sound") },
+    catalog: controls.catalog, bind: controls.bind, list: controls.list, stop: controls.stop
   });
+  report("ui:compact-ready");
 
   function selected() {
     return (settings.sound || "").trim() || lastSound;

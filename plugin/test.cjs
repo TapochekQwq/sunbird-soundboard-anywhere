@@ -3,7 +3,8 @@ const vm = require("node:vm");
 const fs = require("node:fs");
 const source = fs.readFileSync(__dirname + "/soundboard-anywhere.js", "utf8");
 const calls = [], shortcuts = new Map(), storage = new Map();
-let schema, intercept, cleanup, page, settings, voice, observed;
+let schema, intercept, cleanup, page, voice, observed;
+const legacy = { volume: 75, pttKey: "F23", lead: 120, tail: 175 };
 const posts = [];
 const channel = { id: "15", type: 2, guild_id: "20", permission_overwrites: [] };
 const api = {
@@ -18,7 +19,7 @@ const api = {
 const phoenix = {
   settings: { define(s) {
     schema = s;
-    return settings = Object.fromEntries(Object.entries(s).map(([k,v]) => [k,v.default]));
+    return Object.fromEntries(Object.entries(s).map(([k,v]) => [k,legacy[k] ?? v.default]));
   }},
   discord: { onRequest(filter, handler) {
     assert.equal(filter.pathSuffix, "/send-soundboard-sound");
@@ -43,45 +44,64 @@ const phoenix = {
   }
 };
 const flush = () => new Promise(resolve => setImmediate(resolve));
+function press(group, title) {
+  schema[group].onPress();
+  const section = page.sections.find(s => (s.title || s.buttons[0].label).startsWith(title));
+  assert.ok(section, title);
+  section.buttons[0].onPress();
+}
+function edit(group, title, text) {
+  press(group, title);
+  page.sections[0].onInput(text);
+  page.sections[1].buttons[0].onPress();
+}
+const testSound = () => press("choose", "Воспроизвести");
 (async () => {
   vm.runInNewContext(source, { phoenix });
   await flush();
+  assert.ok(Object.values(schema).every(s => s.type === "button"));
+  assert.equal(page, undefined);
   assert.deepEqual(calls.shift(), ["sba_ptt_spec", "134"]);
   const id = "1234567890123456789";
   for (const value of [id, `"${id}"`]) {
     assert.equal(intercept({ body: `{"sound_id":${value}}` }).response.status, 204);
-    assert.deepEqual(calls.pop(), ["sba_play", `0.75\thttps://cdn.discordapp.com/soundboard-sounds/${id}\t1\t1\t0\t120\t150\t1`]);
+    assert.deepEqual(calls.pop(), ["sba_play", `0.75\thttps://cdn.discordapp.com/soundboard-sounds/${id}\t1\t1\t0\t120\t175\t1`]);
     assert.deepEqual(calls.pop(), ["sba_config", "monitor\t0\nmonitorVolume\t50"]);
   }
   intercept({ body: '{"sound_id":"bad"}' });
   assert.equal(calls.length, 0);
-  settings.unknownVoice = "outside";
-  settings.sound = id;
-  schema.test.onPress();
+  press("route", "Пока Sunbird");
+  edit("choose", "ID звука", id);
+  testSound();
   assert.equal(calls.length, 0);
-  settings.unknownVoice = "legacy";
+  press("route", "Пока Sunbird");
   schema.bind.onPress();
   await flush();
   cleanup();
   assert.equal(shortcuts.size, 0);
   vm.runInNewContext(source, { phoenix });
   await flush();
+  press("route", "Пока Sunbird");
+  assert.equal(storage.get("preferences-v1").unknownVoice, "outside");
+  assert.equal(storage.get("preferences-v1").tail, 175);
+  press("route", "Пока Sunbird");
   shortcuts.get("f10").run();
   assert.ok(calls.pop()[1].includes(id));
   schema.list.onPress();
   page.sections[0].buttons[1].onPress();
   assert.equal(shortcuts.size, 0);
   assert.equal(storage.get("bindings-v3").length, 0);
-  settings.pttKey = "Ctrl+Shift+P";
-  schema.pttKey.onChange(settings.pttKey);
+  edit("ptt", "Клавиша", "Ctrl+Shift+P");
   assert.deepEqual(calls.pop(), ["sba_ptt_spec", "162 160 80"]);
-  settings.monitor = true;
-  settings.monitorVolume = 31;
-  settings.lead = 90;
-  settings.tail = 220;
-  settings.gate = true;
-  settings.keep = false;
-  settings.sound = "111";
+  press("audio", "Слышать");
+  edit("audio", "Громкость у себя", "31");
+  edit("ptt", "Пауза", "90");
+  edit("ptt", "Пауза", "900");
+  assert.equal(storage.get("preferences-v1").lead, 90);
+  edit("ptt", "Удерживать после", "220");
+  press("ptt", "Глушить");
+  press("ptt", "Удерживать PTT после");
+  edit("choose", "ID звука", "111");
   schema.catalog.onPress();
   await flush();
   page.sections[0].onChange("20");
@@ -93,22 +113,22 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls.pop(), ["sba_config", "monitor\t1\nmonitorVolume\t31"]);
   voice({ channel_id: null });
   calls.length = 0;
-  schema.test.onPress();
+  testSound();
   assert.equal(calls.length, 0);
-  settings.outside = true;
-  schema.test.onPress();
+  press("route", "Играть через");
+  testSound();
   assert.ok(calls.pop()[1].includes("\t0\t0\t0\t90\t220"));
-  settings.outsidePtt = true;
-  schema.test.onPress();
+  press("route", "Нажимать PTT");
+  testSound();
   assert.ok(calls.pop()[1].includes("\t1\t0\t1\t90\t220"));
-  settings.routing = "fallback";
+  press("route", "Маршрут звука");
   voice({ channel_id: "15", self_mute: true });
   calls.length = 0;
-  schema.test.onPress();
+  testSound();
   assert.equal(calls.length, 0);
   await flush();
   voice({ channel_id: "15", self_mute: false });
-  schema.test.onPress();
+  testSound();
   assert.deepEqual(posts, [["/channels/15/send-soundboard-sound","111"]]);
   const request = { path: "/channels/15/send-soundboard-sound", body: '{"sound_id":"111"}' };
   assert.equal(intercept(request), undefined);
@@ -127,13 +147,13 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
   assert.equal(intercept(request).response.status, 204);
   assert.equal(posts.length, 1);
-  settings.pttEnabled = false;
-  settings.routing = "always";
-  schema.test.onPress();
+  press("ptt", "Удерживать PTT для");
+  press("route", "Маршрут звука");
+  testSound();
   assert.ok(calls.pop()[1].includes("\t0\t0\t0\t90\t220"));
   voice({ channel_id: "15", self_deaf: true });
   calls.length = 0;
-  schema.test.onPress();
+  testSound();
   assert.equal(calls.length, 0);
   cleanup();
 })().catch(e => { console.error(e); process.exitCode = 1; });
