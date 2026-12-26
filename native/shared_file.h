@@ -20,9 +20,13 @@ struct SharedFile {
 #ifdef _WIN32
         if (view) return true;
         wchar_t path[MAX_PATH];
-        DWORD n = GetEnvironmentVariableW(L"ProgramData", path, MAX_PATH);
-        if (n == 0 || n >= MAX_PATH - 40) wcscpy_s(path, L"C:\\ProgramData");
-        wcscat_s(path, L"\\SoundboardAnywhere\\mix.bin");
+        DWORD n = GetEnvironmentVariableW(L"SBA_MIX_FILE", path, MAX_PATH);
+        if (n >= MAX_PATH) return false;
+        if (!n) {
+            n = GetEnvironmentVariableW(L"ProgramData", path, MAX_PATH);
+            if (n == 0 || n >= MAX_PATH - 40) wcscpy_s(path, L"C:\\ProgramData");
+            wcscat_s(path, L"\\SoundboardAnywhere\\mix.bin");
+        }
 
         writable = true;
         file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -39,7 +43,8 @@ struct SharedFile {
         if (!mapping) { close(); return false; }
         view = static_cast<uint8_t*>(MapViewOfFile(mapping, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, kFileSize));
         if (!view) { close(); return false; }
-        if (*reinterpret_cast<uint32_t*>(view) != kMagic) { close(); return false; }
+        const auto* header = reinterpret_cast<const uint32_t*>(view);
+        if (header[0] != kMagic || header[1] != kVersion) { close(); return false; }
         return true;
 #else
         return false;
