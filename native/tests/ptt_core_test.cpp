@@ -6,6 +6,19 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 static bool has(const Acts& a, int vk, bool d) { for (auto& x : a) if (x.first == vk && x.second == d) return true; return false; }
 int main() {
+    { // F23 already held, released mid-sound, pressed again, then a normal cycle
+        Core c; c.setSpec({0x86});
+        CHECK(!c.onKey(0x86, true));
+        CHECK(c.hold(true).empty());
+        CHECK(c.onKey(0x86, false));
+        CHECK(!c.onKey(0x86, true));
+        CHECK(c.release().empty());
+        CHECK(!c.onKey(0x86, false));
+        CHECK(c.belt().empty());
+        CHECK(has(c.hold(true), 0x86, true));
+        CHECK(has(c.release(), 0x86, false));
+        CHECK(c.release().empty());
+    }
     { // plain: press, release
         Core c; c.setSpec({0x7C});  // F13
         auto a = c.hold(true); CHECK(a.size() == 1 && has(a, 0x7C, true));

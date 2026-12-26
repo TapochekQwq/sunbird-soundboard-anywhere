@@ -44,6 +44,8 @@ constexpr size_t kMaxDownload = 4u * 1024u * 1024u;
 using Reply = void (*)(void* slot, const uint8_t* bytes, size_t len);
 
 std::mutex g_mutex;
+std::mutex g_playback;
+std::atomic<uint64_t> g_generation{0};
 sba::SharedFile g_file;
 uint64_t g_slotEndsAt[sba::kSlots] = {};
 std::string g_last = "nothing played yet";
@@ -245,7 +247,9 @@ int writeSlot(const Pcm& pcm, float gain, std::string& err) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_file.view) {
         if (!g_file.open()) { err = "mix.bin not found or not writable. Run apo\\install.ps1 as administrator."; return -1; }
-        if (!g_file.writable) { g_file.close(); err = "mix.bin is read-only for this user. Run apo\\install.ps1 again."; return -1; }
+    }
+    if (!g_file.writable || reinterpret_cast<uint32_t*>(g_file.view)[1] != sba::kVersion) {
+        err = "mix.bin read-only or wrong version"; return -1;
     }
     const size_t frames = pcm.mono.size() < sba::kSlotCapacity ? pcm.mono.size() : sba::kSlotCapacity;
     if (frames < 2) { err = "sound is empty"; return -1; }
@@ -322,11 +326,22 @@ void stopWatcher() {
     g_lastBeat = 0;
 }
 
-void playWorker(std::wstring url, float gain, PttOpts ptt, float ownVolume) {
+void playWorker(uint64_t generation, std::wstring url, float gain, PttOpts ptt, float ownVolume) {
     std::vector<uint8_t> data;
     std::string err;
     Pcm pcm;
-    if (!download(url, data, err) || !decode(data, pcm, err)) { setLast("error: " + err); return; }
+    const bool decoded = download(url, data, err) && decode(data, pcm, err);
+    std::unique_lock<std::mutex> playback(g_playback);
+    if (generation != g_generation) return;
+    if (!decoded || pcm.rate < 1000 || pcm.mono.size() < 2) { setLast("error: " + err); return; }
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if ((!g_file.view && !g_file.open()) || !g_file.writable ||
+            reinterpret_cast<uint32_t*>(g_file.view)[1] != sba::kVersion) {
+            g_last = "error: mix.bin unavailable";
+            return;
+        }
+    }
 
     // hold push-to-talk for the whole sound, and wait the lead time so its first moment is not cut
     std::string pttNote;
@@ -335,11 +350,12 @@ void playWorker(std::wstring url, float gain, PttOpts ptt, float ownVolume) {
         const uint64_t soundMs = pcm.rate ? static_cast<uint64_t>(static_cast<double>(frames) / pcm.rate * 1000.0) : 0;
         bool started = false;
         const std::string perr = g_ptt.hold(ptt.keep, ptt.mute, soundMs + static_cast<uint64_t>(ptt.lead + ptt.tail), started);
-        if (!perr.empty()) pttNote = " ptt-error=" + perr;
+        if (!perr.empty()) { setLast("error: PTT " + perr); return; }
         else if (started && ptt.lead > 0) Sleep(static_cast<DWORD>(ptt.lead));
         if (perr.empty() && ptt.mute && g_ptt.muteFailed()) pttNote = " ptt-error=the microphone mute needs a writable mix.bin (run apo\\install.ps1 -MicGate as administrator)";
     }
 
+    if (generation != g_generation) return;
     const int slot = writeSlot(pcm, gain, err);
     if (slot < 0) {
         g_ptt.release();
@@ -347,6 +363,7 @@ void playWorker(std::wstring url, float gain, PttOpts ptt, float ownVolume) {
         return;
     }
     setLast("played, slot " + std::to_string(slot) + ", " + std::to_string(pcm.mono.size()) + " samples" + pttNote);
+    playback.unlock();
     {
         const Config cfg = getConfig();
         if (cfg.monitor) sba::monitor::play(pcm.mono, pcm.rate, ownVolume * cfg.monitorVolume);   // returns when it is over
@@ -405,7 +422,7 @@ void onHotkey(const std::string& soundId, float ownVolume) {
     float gain = ownVolume * cfg.volume;
     if (gain > 1.0f) gain = 1.0f;
     std::wstring url = L"https://cdn.discordapp.com/soundboard-sounds/" + widen(soundId);
-    try { std::thread(playWorker, std::move(url), gain, cfg.ptt, ownVolume).detach(); } catch (...) { setLast("error: could not start (hotkey)"); }
+    try { std::thread(playWorker, g_generation.load(), std::move(url), gain, cfg.ptt, ownVolume).detach(); } catch (...) { setLast("error: could not start (hotkey)"); }
 }
 
 }  // namespace
@@ -419,9 +436,11 @@ __declspec(dllexport) int sunbird_native_init(const void*) {
     return 0;
 }
 
+__declspec(dllexport) void sba_stop(const uint8_t*, size_t, Reply, void*);
+
 __declspec(dllexport) void sunbird_native_unload(void) {
     g_hotkeys.shutdown();
-    sba::monitor::stopAll();
+    sba_stop(nullptr, 0, nullptr, nullptr);
     g_ptt.shutdown();   // lets go of the key, ends the mic mute and removes the keyboard hook
     stopWatcher();
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -449,8 +468,22 @@ __declspec(dllexport) void sba_play(const uint8_t* arg, size_t len, Reply reply,
         ptt.tail = clampInt(parts[6], 0, 2000, 150);
     }
     const float own = parts.size() >= 8 ? clampFloat(parts[7], 0.0f, 1.0f, gain) : gain;
-    try { std::thread(playWorker, std::move(url), gain, ptt, own).detach(); } catch (...) { say(reply, slot, "error: could not start"); return; }
+    setLast("loading");
+    try { std::thread(playWorker, g_generation.load(), std::move(url), gain, ptt, own).detach(); } catch (...) { say(reply, slot, "error: could not start"); return; }
     say(reply, slot, "ok");
+}
+
+// Independent APO probe: a quiet 0.5 s tone with short fades, no network or PTT.
+__declspec(dllexport) void sba_tone(const uint8_t*, size_t, Reply reply, void* slot) {
+    Pcm pcm;
+    pcm.rate = 48000;
+    for (int i = 0; i < 24000; ++i) {
+        const float fade = std::min({i, 23999 - i, 480}) / 480.0f;
+        pcm.mono.push_back(fade * std::sin(6.2831853f * 650 * i / pcm.rate));
+    }
+    std::string err;
+    const int index = writeSlot(pcm, 0.12f, err);
+    say(reply, slot, index < 0 ? "error: " + err : "mono 48000 slot=" + std::to_string(index));
 }
 
 // arg: virtual-key codes separated by spaces, modifiers first ("162 160 80"). Empty = no key.
@@ -587,11 +620,14 @@ __declspec(dllexport) void sba_hotkeys(const uint8_t* arg, size_t len, Reply rep
 }
 
 __declspec(dllexport) void sba_stop(const uint8_t*, size_t, Reply reply, void* slot) {
+    ++g_generation;
+    std::lock_guard<std::mutex> playback(g_playback);
     g_ptt.release();
     sba::monitor::stopAll();
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file.view && g_file.writable) {
         for (int i = 0; i < sba::kSlots; ++i) {
+            if (!g_slotEndsAt[i]) continue;
             reinterpret_cast<std::atomic<uint32_t>*>(g_file.view + sba::kGlobalHeader + static_cast<size_t>(i) * sba::kSlotSize)->store(0);
             g_slotEndsAt[i] = 0;
         }

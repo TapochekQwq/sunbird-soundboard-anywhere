@@ -46,12 +46,19 @@ inline bool isExtended(int vk) {
     return (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x6F || vk == 0xA3 || vk == 0xA5 || vk == 0x5B || vk == 0x5C;
 }
 
-inline void inject(const Acts& acts) {
+inline bool inject(const Acts& acts) {
     for (const Act& a : acts) {
         DWORD flags = a.second ? 0 : KEYEVENTF_KEYUP;
         if (isExtended(a.first)) flags |= KEYEVENTF_EXTENDEDKEY;
-        keybd_event(static_cast<BYTE>(a.first), static_cast<BYTE>(MapVirtualKeyW(static_cast<UINT>(a.first), 0)), flags, kMagic);
+        INPUT input{};
+        input.type = INPUT_KEYBOARD;
+        input.ki.wVk = static_cast<WORD>(a.first);
+        input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(input.ki.wVk, MAPVK_VK_TO_VSC));
+        input.ki.dwFlags = flags;
+        input.ki.dwExtraInfo = kMagic;
+        if (SendInput(1, &input, sizeof(input)) != 1) return false;
     }
+    return true;
 }
 
 inline void injectOne(int vk, bool down) { inject(Acts{{vk, down}}); }
@@ -100,7 +107,8 @@ public:
 
     // diagnostics: key-downs and key-ups of the push-to-talk key the hook saw (not ours), releases it swallowed
     std::string diag() const {
-        return std::to_string(seenDown_.load()) + "/" + std::to_string(seenUp_.load()) + "/" + std::to_string(swallowed_.load());
+        return std::to_string(seenDown_.load()) + "/" + std::to_string(seenUp_.load()) + "/" + std::to_string(swallowed_.load()) +
+               " externalInjected=" + std::to_string(externalInjected_.load()) + " inputErrors=" + std::to_string(inputErrors_.load());
     }
 
     // Takes the keyboard hook off and puts it back. Hooks run newest first, so a hook installed after Discord's
@@ -129,11 +137,13 @@ public:
     std::string hold(bool keep, bool mute, uint64_t forMs, bool& started) {
         started = false;
         if (!core_.hasSpec()) return "no push-to-talk key is set";
-        std::string err = ensureHook();
+        std::lock_guard<std::mutex> op(op_);
+        // Phoenix can install its own hook when joining a call. Refresh only
+        // before taking ownership, never while our injected down is active.
+        const bool refresh = !remapVk_ && physVk_ == VK_F23 && !holding();
+        std::string err = refresh ? rehook() : ensureHook();
         if (!err.empty()) return err;
         startWorker();
-
-        std::lock_guard<std::mutex> op(op_);
         const uint64_t now = tickMs();
         forMs = std::min<uint64_t>(forMs, kMaxHoldMs);
         {
@@ -155,7 +165,11 @@ public:
                 if (writeMute_ && writeMute_(epochMs() + kMuteLeaseMs)) muteWritten_ = true;
                 else muteFailed_ = true;
             }
-            if (!remapVk_) inject(core_.hold(keep));
+            if (!remapVk_ && !inject(core_.hold(keep))) {
+                ++inputErrors_;
+                releaseLocked();
+                return "SendInput failed";
+            }
         }
         cv_.notify_all();
         return "";
@@ -219,7 +233,13 @@ private:
             until_ = 0;
             muteUntil_ = tickMs() + kMuteAfterReleaseMs;
         }
-        if (!remapVk_) inject(core_.release());
+        if (!remapVk_) {
+            const auto up = core_.release();
+            if (!inject(up)) {
+                ++inputErrors_;
+                if (!core_.physical()) inject(up);
+            }
+        }
         cv_.notify_all();
     }
 
@@ -231,7 +251,12 @@ private:
             // our own injected events return before anything is locked: injecting waits for this hook
             if ((down || up) && k->dwExtraInfo != kMagic) {
                 Manager* m = self();
-                if (m && m->core_.isKey(static_cast<int>(k->vkCode))) (down ? m->seenDown_ : m->seenUp_)++;
+                if (m && m->core_.isKey(static_cast<int>(k->vkCode))) {
+                    (down ? m->seenDown_ : m->seenUp_)++;
+                    // A mouse driver may generate F23. Only our private tag identifies our events.
+                    if (k->flags & LLKHF_INJECTED) ++m->externalInjected_;
+                    m->cv_.notify_all();
+                }
                 if (m && m->remapVk_ && norm(static_cast<int>(k->vkCode)) == norm(m->physVk_)) {
                     m->core_.onKey(static_cast<int>(k->vkCode), down);   // only tracks the physical state
                     m->cv_.notify_all();
@@ -273,6 +298,8 @@ private:
         MSG msg;
         PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // create this thread's message queue first
         HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, &Manager::hookProc, mod, 0);
+        if (hook && physVk_ == VK_F23 && !remapVk_ && !holding())
+            core_.onKey(VK_F23, (GetAsyncKeyState(VK_F23) & 0x8000) != 0);
         {
             std::lock_guard<std::mutex> lock(hookM_);
             hookThreadId_ = GetCurrentThreadId();
@@ -298,13 +325,20 @@ private:
             if (beltAt_ && now >= beltAt_) {
                 beltAt_ = 0;
                 lk.unlock();
-                inject(core_.belt());
+                {
+                    std::lock_guard<std::mutex> op(op_);
+                    inject(core_.belt());
+                }
                 lk.lock();
                 now = tickMs();
             }
             if (holding_ && now >= until_) {
                 lk.unlock();
-                release();   // takes op_, then m_
+                {
+                    std::lock_guard<std::mutex> op(op_);
+                    // Another sound may have extended the deadline while we waited.
+                    if (holding_ && tickMs() >= until_) releaseLocked();
+                }
                 lk.lock();
                 now = tickMs();
             }
@@ -336,6 +370,7 @@ private:
                 }
             } else if (muteWritten_) {
                 if (writeMute_) writeMute_(0);
+                lastLease_ = 0;
                 muteWritten_ = false;
             }
 
@@ -352,6 +387,7 @@ private:
     MuteWriter writeMute_ = nullptr;
 
     std::atomic<int> seenDown_{0}, seenUp_{0}, swallowed_{0};
+    std::atomic<int> externalInjected_{0}, inputErrors_{0};
     std::atomic<int> remapVk_{0};   // 0 = off
     int physVk_ = 0;                // the user's physical key when it is a single key
     bool outDown_ = false;          // remap mode: the virtual key is down right now
