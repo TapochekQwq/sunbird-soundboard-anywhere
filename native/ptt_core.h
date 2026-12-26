@@ -32,6 +32,9 @@ public:
     void setSpec(const std::vector<int>& vks) {
         std::lock_guard<std::mutex> lock(m_);
         for (bool& b : phys_) b = false;
+        for (bool& b : ours_) b = false;
+        owned_ = false;
+        swallowed_ = false;
         spec_ = vks;
         lastPhys_ = false;
         physFlag_ = false;
@@ -50,8 +53,11 @@ public:
         owned_ = true;
         keepHeld_ = keep;
         swallowed_ = false;
-        if (physHeld()) weDown_ = false;          // the user is already holding it
-        else { down(acts); weDown_ = true; }
+        for (int k : spec_) {
+            const int i = norm(k) & 255;
+            ours_[i] = !phys_[i];
+            if (ours_[i]) acts.emplace_back(k, true);
+        }
         reportPhys();
         return acts;
     }
@@ -61,8 +67,11 @@ public:
         std::lock_guard<std::mutex> lock(m_);
         Acts acts;
         owned_ = false;
-        if (!physHeld() && (weDown_ || swallowed_)) up(acts);
-        weDown_ = false;
+        for (auto it = spec_.rbegin(); it != spec_.rend(); ++it) {
+            const int i = norm(*it) & 255;
+            if (ours_[i] && !phys_[i]) acts.emplace_back(*it, false);
+            ours_[i] = false;
+        }
         swallowed_ = false;
         return acts;
     }
@@ -73,9 +82,9 @@ public:
         std::lock_guard<std::mutex> lock(m_);
         if (!isSpec(vk)) return false;            // keys that are not the PTT key are never looked at
         phys_[norm(vk) & 255] = isDown;
-        bool swallow = false;
-        if (isDown) swallowed_ = false;           // the user pressed again: their own up works normally
-        else if (owned_ && keepHeld_) { swallow = true; swallowed_ = true; }
+        const bool swallow = !isDown && owned_ && keepHeld_;
+        ours_[norm(vk) & 255] = swallow;
+        if (swallow) swallowed_ = true;
         reportPhys();
         return swallow;
     }
@@ -85,7 +94,10 @@ public:
     Acts belt() {
         std::lock_guard<std::mutex> lock(m_);
         Acts acts;
-        if (owned_ && swallowed_ && !physHeld()) down(acts);
+        if (owned_ && swallowed_) {
+            for (int k : spec_) if (ours_[norm(k) & 255]) acts.emplace_back(k, true);
+            swallowed_ = false;
+        }
         return acts;
     }
 
@@ -108,8 +120,6 @@ private:
         for (int k : spec_) if (!phys_[norm(k) & 255]) return false;
         return true;
     }
-    void down(Acts& a) const { for (int k : spec_) a.emplace_back(k, true); }
-    void up(Acts& a) const { for (size_t i = spec_.size(); i-- > 0;) a.emplace_back(spec_[i], false); }
     void reportPhys() {
         const bool p = physHeld();
         if (p != lastPhys_) { lastPhys_ = p; physFlag_ = p; }
@@ -119,7 +129,7 @@ private:
     std::vector<int> spec_;
     bool phys_[256] = {};
     bool owned_ = false;      // a sound is playing and we hold push-to-talk for it
-    bool weDown_ = false;     // we pressed the keys ourselves and they are still down
+    bool ours_[256] = {};    // never release a modifier still held by the user
     bool swallowed_ = false;  // the user released while we hold: their key-up was swallowed
     bool keepHeld_ = true;
     bool lastPhys_ = false;

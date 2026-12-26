@@ -80,6 +80,7 @@ public:
     // Sets the key (virtual-key codes, modifiers first). Starts the keyboard hook when needed. "" = ok.
     std::string setSpec(const std::vector<int>& vks) {
         core_.setSpec(vks);
+        keys_ = vks;
         physVk_ = vks.size() == 1 ? vks[0] : 0;
         if (vks.empty()) remapVk_ = 0;
         if (vks.empty()) return "";
@@ -140,7 +141,7 @@ public:
         std::lock_guard<std::mutex> op(op_);
         // Phoenix can install its own hook when joining a call. Refresh only
         // before taking ownership, never while our injected down is active.
-        const bool refresh = !remapVk_ && physVk_ == VK_F23 && !holding();
+        const bool refresh = !remapVk_ && !holding();
         std::string err = refresh ? rehook() : ensureHook();
         if (!err.empty()) return err;
         startWorker();
@@ -205,6 +206,8 @@ public:
         std::lock_guard<std::mutex> lock(m_);
         quit_ = false;
         holding_ = false;
+        mute_ = false;
+        muteUntil_ = beltAt_ = lastLease_ = 0;
         workerOn_ = false;
     }
 
@@ -298,8 +301,9 @@ private:
         MSG msg;
         PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // create this thread's message queue first
         HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, &Manager::hookProc, mod, 0);
-        if (hook && physVk_ == VK_F23 && !remapVk_ && !holding())
-            core_.onKey(VK_F23, (GetAsyncKeyState(VK_F23) & 0x8000) != 0);
+        if (hook && !remapVk_ && !holding()) {
+            for (int key : keys_) core_.onKey(key, (GetAsyncKeyState(key) & 0x8000) != 0);
+        }
         {
             std::lock_guard<std::mutex> lock(hookM_);
             hookThreadId_ = GetCurrentThreadId();
@@ -384,6 +388,7 @@ private:
     }
 
     Core core_;
+    std::vector<int> keys_;
     MuteWriter writeMute_ = nullptr;
 
     std::atomic<int> seenDown_{0}, seenUp_{0}, swallowed_{0};

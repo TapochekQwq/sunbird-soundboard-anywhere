@@ -6,6 +6,20 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 static bool has(const Acts& a, int vk, bool d) { for (auto& x : a) if (x.first == vk && x.second == d) return true; return false; }
 int main() {
+    {
+        Core c; c.setSpec({0xA2, 'P'});
+        c.onKey(0xA2, true);
+        auto a = c.hold(true);
+        CHECK(a.size() == 1 && has(a, 'P', true));
+        auto r = c.release();
+        CHECK(r.size() == 1 && has(r, 'P', false));
+        CHECK(!c.onKey(0xA2, false));
+        c.hold(true);
+        c.onKey('P', true);
+        r = c.release();
+        CHECK(r.size() == 1 && has(r, 0xA2, false));
+        CHECK(!c.onKey('P', false));
+    }
     { // F23 already held, released mid-sound, pressed again, then a normal cycle
         Core c; c.setSpec({0x86});
         CHECK(!c.onKey(0x86, true));

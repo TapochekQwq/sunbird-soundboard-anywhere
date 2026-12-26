@@ -500,6 +500,11 @@ __declspec(dllexport) void sba_ptt_spec(const uint8_t* arg, size_t len, Reply re
         vks.push_back(static_cast<int>(v));
         i = static_cast<size_t>(end - text.c_str());
     }
+    // Finish ownership using the old key and cancel pending downloads before
+    // replacing the hook. Otherwise the old key could remain pressed.
+    ++g_generation;
+    std::lock_guard<std::mutex> playback(g_playback);
+    if (g_ptt.hasSpec()) g_ptt.shutdown();
     const std::string err = g_ptt.setSpec(vks);
     say(reply, slot, err.empty() ? "ok" : "error: " + err);
 }
