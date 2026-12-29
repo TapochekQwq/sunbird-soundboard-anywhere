@@ -1,5 +1,5 @@
 // @description SoundboardAnywhere: моно через Equalizer APO, PTT, звуки серверов и глобальные клавиши
-// @version 3.1.1
+// @version 3.2.0
 // @author MagicKey08, yash, TapochekQwq
 // @platform windows-x86_64
 // @permissions discord-read discord-write gateway-send native global-shortcuts
@@ -115,7 +115,7 @@
       { value: "fallback", label: "Discord, если доступен, иначе микрофон" }
     ], onChange(value) { if (value === "fallback") void refreshRoute(); } },
     notify: { type: "switch", title: "Показывать маршрут и причину", default: false },
-    catalog: { type: "button", title: "Саундборд: стандартные звуки и серверы", onPress: () => void catalog() },
+    catalog: { type: "button", title: "Открыть саундборд", onPress: () => openBoard() },
     sound: { type: "text", title: "ID звука для привязки",
       description: "Оставь пустым для последнего нажатого звука. Для ID нажми Enter.", default: "" },
     test: { type: "button", title: "Воспроизвести выбранный звук", onPress() { trigger(selected()); } },
@@ -224,10 +224,13 @@
   function remember(data, guild) {
     loaded.add(guild);
     const ids = [];
+    // Удалённые на сервере звуки не должны оставаться из кэша.
+    for (const [id, s] of sounds) if (s.guild === guild) sounds.delete(id);
     for (const s of Array.isArray(data) ? data : data?.items || []) {
       if (!valid(s.sound_id)) continue;
       const volume = Number.isFinite(s.volume) ? Math.max(0, Math.min(1, s.volume)) : 1;
-      sounds.set(s.sound_id, { guild, volume, name: String(s.name || s.sound_id), available: s.available !== false });
+      sounds.set(s.sound_id, { guild, volume, name: String(s.name || s.sound_id),
+        emoji: typeof s.emoji_name === "string" ? s.emoji_name : "", available: s.available !== false });
       ids.push(s.sound_id);
     }
     return ids;
@@ -249,52 +252,264 @@
     if (res.status === 200) remember(res.json(), "0");
   });
 
-  async function catalog() {
-    const owner = account;
-    const options = [{ value: "0", label: "Стандартные звуки" }];
-    const here = phoenix.here?.()?.guildId;
-    if (valid(here)) options.push({ value: here, label: "Открытый сервер" });
+  // ---------- Мини-саундборд в плавающей панели ----------
+  const CACHE = "catalog-v1", FAVS = "favorites-v1", POS = "panel-pos-v1";
+  const PAGE_SIZE = 60;
+  const stored = key => { const v = phoenix.storage.get(key); return Array.isArray(v) ? v : []; };
+  const favorites = new Set(stored(FAVS));
+  let guildNames = new Map([["0", "Стандартные звуки"]]);
+  let panel, loading = "", loadedAll = false, loadRun = 0;
+  const ui = { view: "board", query: "", source: "all", mode: "play", limit: PAGE_SIZE, sound: "", draft: "" };
+
+  for (const s of stored(CACHE)) {
+    if (!valid(s.id)) continue;
+    sounds.set(s.id, { guild: s.guild, volume: s.volume, name: s.name, emoji: s.emoji, available: s.available });
+    if (s.guildName) guildNames.set(s.guild, s.guildName);
+  }
+
+  function saveCache() {
+    phoenix.storage.set(CACHE, Array.from(sounds, ([id, s]) =>
+      s.name && { id, ...s, guildName: guildNames.get(s.guild) }).filter(Boolean));
+  }
+
+  const soundName = id => sounds.get(id)?.name || id;
+  const norm = text => String(text).toLowerCase().replace(/ё/g, "е");
+  const short = text => text.length > 24 ? text.slice(0, 23) + "…" : text;
+  const bindsOf = id => Array.from(registrations).filter(([, item]) => item.entry.id === id);
+
+  async function loadAll(force) {
+    if (loading || (loadedAll && !force)) return;
+    const owner = account, ticket = ++loadRun;
+    const stale = () => closed || owner !== account || ticket !== loadRun;
+    loading = "Загружаю список серверов…";
+    render();
+    let failed = 0;
     try {
       const guilds = await get("/users/@me/guilds?limit=200");
       if (!Array.isArray(guilds)) throw Error("guild-list");
-      for (const g of guilds) {
-        if (valid(g.id) && g.id !== here) options.push({ value: g.id, label: g.name });
+      if (stale()) return;
+      for (const g of guilds) if (valid(g.id)) guildNames.set(g.id, String(g.name));
+      const ids = ["0", ...guilds.map(g => g.id).filter(valid)];
+      for (let i = 0; i < ids.length; i++) {
+        const guild = ids[i];
+        if (!force && loaded.has(guild)) continue;
+        const path = guild === "0" ? "/soundboard-default-sounds" : `/guilds/${guild}/soundboard-sounds`;
+        try {
+          let res = await phoenix.discord.get(path);
+          if (res.status === 429) {
+            await phoenix.sleep(Math.ceil((Number(res.json().retry_after) || 1) * 1000));
+            res = await phoenix.discord.get(path);
+          }
+          if (stale()) return;
+          if (res.ok) remember(res.json(), guild); else ++failed;
+        } catch { ++failed; }
+        loading = `Загружаю звуки: ${i + 1} из ${ids.length}`;
+        if (i % 5 === 0) render();
+        await phoenix.sleep(250);
+        if (stale()) return;
       }
-    } catch { show("Список серверов недоступен"); }
-    if (closed || owner !== account) return;
-    let guild = options[0].value;
-    phoenix.ui.openPage({ title: "Саундборд", sections: [
-      { type: "select", title: "Источник", options, value: guild, onChange(value) { guild = value; } },
-      { type: "buttons", buttons: [{ label: "Открыть звуки", onPress: () => void soundPage(guild) }] }
-    ]});
+      loadedAll = !failed;
+      if (failed) show(`Не загрузились серверы: ${failed}. Нажми «Обновить»`);
+    } catch {
+      if (!stale()) show("Не удалось загрузить список серверов");
+    } finally {
+      if (ticket === loadRun) {
+        loading = "";
+        saveCache();
+        render();
+      }
+    }
   }
 
-  async function soundPage(guild) {
-    const owner = account;
+  function matching() {
+    const words = norm(ui.query).split(/\s+/).filter(Boolean);
+    const here = phoenix.here?.()?.guildId;
+    const rank = guild => guild === here ? 0 : guild === "0" ? 2 : 1;
+    return Array.from(sounds).filter(([id, s]) => {
+      if (!s.name) return false;
+      if (ui.source === "fav" && !favorites.has(id)) return false;
+      if (ui.source === "bound" && !bindsOf(id).length) return false;
+      if (!["all", "fav", "bound"].includes(ui.source) && s.guild !== ui.source) return false;
+      const text = norm(`${s.name} ${guildNames.get(s.guild) || ""}`);
+      return words.every(word => text.includes(word));
+    }).sort(([a, x], [b, y]) =>
+      Number(favorites.has(b)) - Number(favorites.has(a)) ||
+      rank(x.guild) - rank(y.guild) ||
+      String(guildNames.get(x.guild)).localeCompare(String(guildNames.get(y.guild))) ||
+      x.name.localeCompare(y.name));
+  }
+
+  function press(id) {
+    if (ui.mode === "fav") {
+      if (!favorites.delete(id)) favorites.add(id);
+      phoenix.storage.set(FAVS, Array.from(favorites));
+    } else if (ui.mode === "bind") {
+      lastSound = id;
+      if (settings.sound) commitValue("sound", "");
+      Object.assign(ui, { view: "bind", sound: id, draft: "" });
+    } else {
+      lastSound = id;
+      return trigger(id);
+    }
+    render();
+  }
+
+  function setVolume(step) {
+    commitValue("volume", Math.max(0, Math.min(100, settings.volume + step)));
+    render();
+  }
+
+  function boardSections() {
+    const sources = [
+      { value: "all", label: "Все звуки" },
+      { value: "fav", label: "★ Избранное" },
+      { value: "bound", label: "⌨ С биндами" },
+      ...Array.from(new Set(Array.from(sounds.values(), s => s.guild)))
+        .filter(guild => guildNames.has(guild))
+        .map(guild => ({ value: guild, label: guildNames.get(guild) }))
+    ];
+    const mode = (value, label) => ({ label, primary: ui.mode === value,
+      onPress() { ui.mode = value; render(); } });
+    // Поле поиска всегда первое: иначе панель пересоздаст его и потеряет фокус.
+    /** @type {Phoenix.PageSection[]} */
+    const sections = [
+      { type: "field", title: "Поиск", value: ui.query,
+        onInput(text) { ui.query = text; ui.limit = PAGE_SIZE; render(); } },
+      { type: "select", title: "Откуда", options: sources, value: ui.source,
+        onChange(value) { ui.source = value; ui.limit = PAGE_SIZE; render(); } },
+      { type: "buttons", title: "Нажатие на звук", buttons: [
+        mode("play", "▶ Играть"), mode("bind", "⌨ Бинд"), mode("fav", "★ В избранное")
+      ]},
+      { type: "buttons", title: `Громкость: ${settings.volume}%`, buttons: [
+        { label: "−10", onPress: () => setVolume(-10) },
+        { label: "+10", onPress: () => setVolume(10) },
+        { label: "■ Стоп", danger: true, onPress() { stop(); } },
+        { label: "↻ Обновить", onPress: () => void loadAll(true) }
+      ]}
+    ];
+    if (loading) sections.push({ type: "text", text: loading });
+
+    const found = matching();
+    let group, buttons;
+    for (const [id, s] of found.slice(0, ui.limit)) {
+      const title = favorites.has(id) ? "★ Избранное" : guildNames.get(s.guild) || "Другой сервер";
+      if (title !== group) {
+        group = title;
+        buttons = [];
+        sections.push({ type: "buttons", title, buttons });
+      }
+      const bind = bindsOf(id)[0]?.[0];
+      buttons.push({ label: `${s.emoji || "🔊"} ${short(s.name)}${bind ? ` · ${bind}` : ""}`,
+        onPress: () => press(id) });
+    }
+    if (!found.length && !loading) {
+      sections.push({ type: "text", text: ui.query ? "Ничего не найдено. Попробуй другое название."
+        : ui.source === "fav" ? "Пусто. Выбери «★ В избранное» и нажми на звук."
+        : ui.source === "bound" ? "Пусто. Выбери «⌨ Бинд» и нажми на звук."
+        : "Звуков пока нет. Нажми «Обновить»." });
+    }
+    if (found.length > ui.limit) {
+      sections.push({ type: "buttons", buttons: [{ label: `Показать ещё (${found.length - ui.limit})`,
+        onPress() { ui.limit += PAGE_SIZE; render(); } }] });
+    }
+    return sections;
+  }
+
+  function parseCombo(text) {
+    let value = text.toLowerCase().replace(/\s+/g, "");
+    let key = "";
+    const plus = /(^|\+)(numpad\+|num\+)$/.exec(value);
+    if (plus) {
+      key = "numpad+";
+      value = value.slice(0, plus.index);
+    }
+    const shortcut = { key, ctrl: false, shift: false, alt: false };
+    for (const part of value.split("+").filter(Boolean)) {
+      if (part === "ctrl" || part === "shift" || part === "alt") shortcut[part] = true;
+      else if (shortcut.key) return null;
+      else shortcut.key = part.replace(/^num(?=\d$)/, "numpad");
+    }
+    return shortcut.key && !["win", "meta", "super", "cmd", "control"].includes(shortcut.key)
+      ? shortcut : null;
+  }
+
+  function assign(shortcut) {
+    if (!shortcut) return show("Не понял сочетание. Пример: Ctrl+Alt+1 или Numpad5");
+    if (conflicts(shortcut.key)) return show("Клавиша занята PTT");
+    const id = ui.sound, sound = sounds.get(id);
     try {
-      const ids = await loadSounds(guild);
-      if (closed || owner !== account) return;
-      if (!ids.length) return show("Нет доступных звуков");
-      let id = ids[0];
-      const options = ids.map(value => ({ value, label: sounds.get(value).name }));
-      phoenix.ui.openPage({ title: "Звуки", sections: [
-        { type: "select", title: "Звук", options, value: id, onChange(value) { id = value; } },
-        { type: "buttons", buttons: [
-          { label: "Играть", onPress() { lastSound = id; trigger(id); } },
-          { label: "Выбрать для бинда", onPress() {
-            lastSound = id;
-            show("Очисти поле ID и нажми «Записать глобальный бинд» в настройках");
-          }}
-        ]}
+      register({ shortcut, id, guild: sound?.guild, volume: sound?.volume });
+      save();
+      show(`${label(shortcut)} → ${soundName(id)}`);
+      ui.view = "board";
+      render();
+    } catch { show("Такую клавишу назначить не получилось"); }
+  }
+
+  function bindSections() {
+    const id = ui.sound;
+    const free = list => list.map(parseCombo).filter(s => !registrations.has(label(s)) && !conflicts(s.key))
+      .map(s => ({ label: label(s), onPress: () => assign(s) }));
+    const digits = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    /** @type {Phoenix.PageSection[]} */
+    const sections = [
+      { type: "text", title: soundName(id), text: "Выбери свободное сочетание или впиши своё." },
+      { type: "buttons", buttons: [
+        { label: "← Назад", onPress() { ui.view = "board"; render(); } },
+        { label: "▶ Прослушать", onPress: () => trigger(id) }
+      ]},
+      { type: "field", title: "Своё сочетание", value: ui.draft,
+        description: "Например: Ctrl+Alt+Q, F10, Numpad5", onInput(text) { ui.draft = text; } },
+      { type: "buttons", buttons: [{ label: "Назначить", primary: true,
+        onPress: () => assign(parseCombo(ui.draft)) }] },
+      { type: "buttons", title: "Numpad", buttons: free(digits.map(n => `numpad${n}`)) },
+      { type: "buttons", title: "Ctrl+Alt", buttons: free(digits.map(n => `ctrl+alt+${n}`)) }
+    ];
+    for (const [name, item] of bindsOf(id)) {
+      sections.push({ type: "buttons", title: `Сейчас: ${name}`, buttons: [
+        { label: "Удалить бинд", danger: true, onPress() {
+          item.remove();
+          registrations.delete(name);
+          save();
+          render();
+        }}
       ]});
-    } catch { show("Не удалось прочитать звуки. Можно использовать ID."); }
+    }
+    return sections;
+  }
+
+  function panelContent() {
+    return ui.view === "bind"
+      ? { title: "Бинд для звука", sections: bindSections() }
+      : { title: "Soundboard Anywhere", sections: boardSections() };
+  }
+
+  function render() {
+    if (!closed && panel && !panel.update(panelContent())) panel = undefined;
+  }
+
+  function openBoard() {
+    if (!phoenix.ui.showFloatingPanel) return show("Обнови Sunbird: в этой версии нет плавающих панелей");
+    if (panel) {
+      panel.close();
+      panel = undefined;
+      return;
+    }
+    ui.view = "board";
+    const [x = 80, y = 160] = stored(POS);
+    panel = phoenix.ui.showFloatingPanel({
+      ...panelContent(), x, y, width: 460, maxHeight: 520,
+      onClose() { panel = undefined; },
+      onMove(left, top) { phoenix.storage.set(POS, [left, top]); }
+    });
+    void loadAll(false);
   }
 
   try {
     phoenix.ui.addAccountButton?.({
       label: "SoundboardAnywhere",
       icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M2 9h3v6H2zM7 5h3v14H7zM12 2h3v20h-3zM17 7h3v10h-3z"/></svg>',
-      onPress: () => void catalog()
+      onPress: openBoard
     });
   } catch { report("account-button-unavailable"); }
 
@@ -380,6 +595,13 @@
     sounds.clear();
     loaded.clear();
     voice = routeInfo = lastSound = undefined;
+    ++loadRun;
+    loading = "";
+    loadedAll = false;
+    guildNames = new Map([["0", "Стандартные звуки"]]);
+    phoenix.storage.set(CACHE, []);
+    panel?.close();
+    panel = undefined;
   });
 
   function reason(id, channel) {
@@ -514,7 +736,8 @@
       const sound = sounds.get(id);
       register({ shortcut, id, guild: sound?.guild, volume: sound?.volume });
       save();
-      show(`${label(shortcut)} → ${id}`);
+      show(`${label(shortcut)} → ${soundName(id)}`);
+      render();
     } catch {
       show("Sunbird не смог записать или назначить сочетание");
     }
@@ -523,7 +746,7 @@
   function menu() {
     /** @type {Phoenix.PageSection[]} */
     const sections = Array.from(registrations, ([name, item]) => ({
-      type: /** @type {const} */ ("buttons"), title: `${name} → ${item.entry.id}`,
+      type: /** @type {const} */ ("buttons"), title: `${name} → ${soundName(item.entry.id)}`,
       buttons: [
         { label: "Воспроизвести", onPress: () => trigger(item.entry.id, item.entry) },
         { label: "Удалить", danger: true, onPress() {
@@ -540,6 +763,7 @@
 
   phoenix.onUnload(() => {
     for (const item of registrations.values()) item.remove();
+    panel?.close();
     closed = true;
   });
   if (!phoenix.native) return report("native-pending");
